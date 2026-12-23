@@ -1,0 +1,495 @@
+@file:When(BuildTarget.IS_TEST)
+
+import grove.crypto as gcrypto
+import std.fs
+import std.path
+import std.testing
+
+@Test
+fun TestEncryptedFileKeyringRoundTripAndReopen(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "roundtrip")
+	let vaultPath = path.Path.New(dir).Join("vault.lkrg").AsString()
+	let pw = "correct-horse-battery-staple"
+
+	let v1 = match EncryptedFileKeyring.OpenWithParams(vaultPath, pw, KeyringLimits.Default(), FastKdf()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("initial open failed: " + e.ToString())
+			return
+		}
+	}
+	match v1.Set("openai", "prod", "sk-prod-12345") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let rawAfterSet1 = match fs.ReadBytes(vaultPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let nonce1 = SliceToByteList(rawAfterSet1.AsSlice()[VAULT_HEADER_LEN..VAULT_HEADER_LEN + VAULT_NONCE_LEN])
+
+	// Exercise trait dispatch on file keyring as well.
+	ExerciseBackendViaTrait(t, v1)
+
+	let rawAfterMore = match fs.ReadBytes(vaultPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let nonce2 = SliceToByteList(rawAfterMore.AsSlice()[VAULT_HEADER_LEN..VAULT_HEADER_LEN + VAULT_NONCE_LEN])
+	t.Assert(!gcrypto.ConstantTimeEqual(nonce1.AsSlice(), nonce2.AsSlice()), "nonce must rotate on each write")
+	// Plaintext secret must not appear anywhere on disk.
+	let diskText = String.FromBytes(rawAfterMore.AsSlice())
+	t.Assert(!diskText.Contains("sk-prod-12345"), "plaintext secret found in vault file")
+
+	v1.Lock()
+
+	// Reopen via standard Open() contract — reads KDF params from header.
+	let v2 = match EncryptedFileKeyring.Open(vaultPath, pw, KeyringLimits.Default()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("reopen failed: " + e.ToString())
+			return
+		}
+	}
+	match v2.Get("openai", "prod") {
+		.Ok(s) => t.Equal(s, "sk-prod-12345")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match v2.Get("github", "zoe") {
+		.Ok(s) => t.Equal(s, "tok-z")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match v2.Get("github", "alice") {
+		.Ok(_) => t.Fail("deleted entry reappeared after reopen")
+		.Err(e) => ExpectKind(t, e, .NotFound, "deleted after reopen")
+	}
+	v2.Lock()
+}
+
+@Test
+fun TestEncryptedFileKeyringDefaultStrongParamsHeader(t: ^testing.Test) {
+	// Verify default Open() writes OWASP Argon2id parameters (19456 KiB, t=2, p=1).
+	let dir = UniqueTestDir(t, "default-kdf")
+	let vaultPath = path.Path.New(dir).Join("strong.lkrg").AsString()
+	let v = match EncryptedFileKeyring.Open(vaultPath, "strong-passphrase", KeyringLimits.Default()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("default Open failed: " + e.ToString())
+			return
+		}
+	}
+	v.Lock()
+	let raw = match fs.ReadBytes(vaultPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(raw.AsSlice()[0..4]), "LKRG")
+	t.Equal(raw[4], 1u8)
+	t.Equal(raw[5], 1u8)
+	t.Equal(ReadU32LETest(raw.AsSlice(), 8), 19456u32)
+	t.Equal(ReadU32LETest(raw.AsSlice(), 12), 2u32)
+	t.Equal(ReadU32LETest(raw.AsSlice(), 16), 1u32)
+	t.Equal(ReadU32LETest(raw.AsSlice(), 20), 16u32)
+}
+
+@Test
+fun TestEncryptedFileKeyringWrongPasswordReturnsAuthFailed(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "wrong-pw")
+	let vaultPath = path.Path.New(dir).Join("auth.lkrg").AsString()
+	let pw = "right-password-123"
+	let wrongPw = "wrong-password-456"
+	let secret = "TOP_SECRET_AUTH_TOKEN_XYZ"
+	let v = match EncryptedFileKeyring.OpenWithParams(vaultPath, pw, KeyringLimits.Default(), FastKdf()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match v.Set("api", "key", secret) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	v.Lock()
+
+	match EncryptedFileKeyring.Open(vaultPath, wrongPw, KeyringLimits.Default()) {
+		.Ok(_) => t.Fail("expected AuthFailed for wrong password")
+		.Err(e) => {
+			ExpectKind(t, e, .AuthFailed, "wrong password")
+			AssertNoLeak(t, e, secret, wrongPw)
+		}
+	}
+}
+
+@Test
+fun TestEncryptedFileKeyringTamperReturnsCorrupted(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "tamper")
+	let vaultPath = path.Path.New(dir).Join("orig.lkrg").AsString()
+	let pw = "tamper-password"
+	let v = match EncryptedFileKeyring.OpenWithParams(vaultPath, pw, KeyringLimits.Default(), FastKdf()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match v.Set("aws", "access", "AKIA_TEST_SECRET") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	v.Lock()
+
+	let orig = match fs.ReadBytes(vaultPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let badPath = path.Path.New(dir).Join("bad.lkrg").AsString()
+
+	// Single-byte flips across magic, version, kdfId, reserved, params, salt, nonce, ctLen, ciphertext, tag, trailer.
+	let flipOffsets: List[I64] = [0, 4, 5, 6, 8, 12, 16, 20, 24, 39, 40, 51, 52, 56, orig.Len() - VAULT_TRAILER_LEN - 1, orig.Len() - 1]
+	for off in flipOffsets {
+		let copy = SliceToByteList(orig.AsSlice())
+		copy.Set(off, copy[off] ^ 0x01u8)
+		match fs.WriteBytes(badPath, copy.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		match EncryptedFileKeyring.Open(badPath, pw, KeyringLimits.Default()) {
+			.Ok(_) => t.Fail("expected Corrupted for flip at offset " + off.ToString())
+			.Err(e) => ExpectKind(t, e, .Corrupted, "flip@" + off.ToString())
+		}
+	}
+
+	// Huge memoryKiB DoS header with recomputed valid trailer MUST be rejected before Argon2id.
+	let dos = SliceToByteList(orig.AsSlice())
+	dos.Set(8, 0xFFu8)
+	dos.Set(9, 0xFFu8)
+	dos.Set(10, 0xFFu8)
+	dos.Set(11, 0x7Fu8)
+	let dosFixed = ResealRawWithValidTrailer(dos)
+	match fs.WriteBytes(badPath, dosFixed.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncryptedFileKeyring.Open(badPath, pw, KeyringLimits.Default()) {
+		.Ok(_) => t.Fail("expected Corrupted for DoS memoryKiB header")
+		.Err(e) => ExpectKind(t, e, .Corrupted, "DoS memoryKiB")
+	}
+
+	// Truncations.
+	let truncLens: List[I64] = [0, 3, 39, 55, orig.Len() - 1]
+	for tl in truncLens {
+		match fs.WriteBytes(badPath, orig.AsSlice()[0..tl]) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		match EncryptedFileKeyring.Open(badPath, pw, KeyringLimits.Default()) {
+			.Ok(_) => t.Fail("expected Corrupted for truncation len " + tl.ToString())
+			.Err(e) => ExpectKind(t, e, .Corrupted, "trunc@" + tl.ToString())
+		}
+	}
+
+	// Trailing garbage byte.
+	let extra = SliceToByteList(orig.AsSlice())
+	extra.Push(0xAAu8)
+	match fs.WriteBytes(badPath, extra.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncryptedFileKeyring.Open(badPath, pw, KeyringLimits.Default()) {
+		.Ok(_) => t.Fail("expected Corrupted for trailing byte")
+		.Err(e) => ExpectKind(t, e, .Corrupted, "trailing byte")
+	}
+}
+
+@Test
+fun TestEncryptedFileKeyringCorruptedInnerPayload(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "inner-corrupt")
+	let badPath = path.Path.New(dir).Join("inner.lkrg").AsString()
+	let pw = "inner-test-pw"
+	let salt = SliceToByteList(b"0123456789abcdef")
+	let nonce = b"abcdefghijkl"
+	let kdf = FastKdf()
+	let header = match EncodeVaultHeader(kdf, salt.AsSlice()) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let key = match DeriveVaultKey(pw, salt.AsSlice(), kdf) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. Trailing byte inside decrypted payload.
+	let trailing: List[U8] = [0u8, 0u8, 0u8, 0u8, 0xFFu8]
+	let env1 = SealCustomPlaintextEnvelope(header, key, nonce, trailing)
+	match fs.WriteBytes(badPath, env1.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncryptedFileKeyring.Open(badPath, pw, KeyringLimits.Default()) {
+		.Ok(_) => t.Fail("expected Corrupted for trailing payload byte")
+		.Err(e) => ExpectKind(t, e, .Corrupted, "inner trailing")
+	}
+
+	// 2. Duplicate (service, account) inside decrypted payload.
+	let dup: List[U8] = []
+	PushU32LE(dup, 2u32)
+	var k: I64 = 0
+	for k < 2 {
+		PushU32LE(dup, 1u32)
+		dup.Push(b'a')
+		PushU32LE(dup, 1u32)
+		dup.Push(b'b')
+		PushU32LE(dup, 1u32)
+		dup.Push(b'c')
+		k += 1
+	}
+	let env2 = SealCustomPlaintextEnvelope(header, key, nonce, dup)
+	match fs.WriteBytes(badPath, env2.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncryptedFileKeyring.Open(badPath, pw, KeyringLimits.Default()) {
+		.Ok(_) => t.Fail("expected Corrupted for duplicate inner entry")
+		.Err(e) => ExpectKind(t, e, .Corrupted, "inner duplicate")
+	}
+
+	// 3. Control byte (NUL) in service name inside decrypted payload.
+	let nulSvc: List[U8] = []
+	PushU32LE(nulSvc, 1u32)
+	PushU32LE(nulSvc, 2u32)
+	nulSvc.Push(b'a')
+	nulSvc.Push(0u8)
+	PushU32LE(nulSvc, 1u32)
+	nulSvc.Push(b'b')
+	PushU32LE(nulSvc, 1u32)
+	nulSvc.Push(b'c')
+	let env3 = SealCustomPlaintextEnvelope(header, key, nonce, nulSvc)
+	match fs.WriteBytes(badPath, env3.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncryptedFileKeyring.Open(badPath, pw, KeyringLimits.Default()) {
+		.Ok(_) => t.Fail("expected Corrupted for NUL in service")
+		.Err(e) => ExpectKind(t, e, .Corrupted, "inner NUL")
+	}
+
+	// 4. Invalid UTF-8 in secret inside decrypted payload.
+	let badUtf8: List[U8] = []
+	PushU32LE(badUtf8, 1u32)
+	PushU32LE(badUtf8, 1u32)
+	badUtf8.Push(b'a')
+	PushU32LE(badUtf8, 1u32)
+	badUtf8.Push(b'b')
+	PushU32LE(badUtf8, 2u32)
+	badUtf8.Push(0xFFu8)
+	badUtf8.Push(0xFEu8)
+	let env4 = SealCustomPlaintextEnvelope(header, key, nonce, badUtf8)
+	match fs.WriteBytes(badPath, env4.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncryptedFileKeyring.Open(badPath, pw, KeyringLimits.Default()) {
+		.Ok(_) => t.Fail("expected Corrupted for invalid UTF-8")
+		.Err(e) => ExpectKind(t, e, .Corrupted, "inner UTF-8")
+	}
+}
+
+@Test
+fun TestEncryptedFileKeyringLockZeroizesKeyAndRejectsOps(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "lock")
+	let vaultPath = path.Path.New(dir).Join("lock.lkrg").AsString()
+	let v = match EncryptedFileKeyring.OpenWithParams(vaultPath, "lock-pw", KeyringLimits.Default(), FastKdf()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match v.Set("db", "root", "s3cr3t-value") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert(!v.IsLocked())
+	v.Lock()
+	t.Assert(v.IsLocked())
+	// White-box check: derived 32-byte key in memory must be all zero bytes.
+	t.Equal((*v.state).key.Len(), VAULT_KEY_LEN)
+	var i: I64 = 0
+	for i < (*v.state).key.Len() {
+		t.Equal((*v.state).key[i], 0u8, "key byte not zeroized at index " + i.ToString())
+		i += 1
+	}
+	t.Equal((*v.state).entries.Len(), 0)
+	// Idempotent second Lock().
+	v.Lock()
+	t.Assert(v.IsLocked())
+
+	match v.Get("db", "root") {
+		.Ok(_) => t.Fail("expected Locked on Get")
+		.Err(e) => ExpectKind(t, e, .Locked, "Get after Lock")
+	}
+	match v.Set("db", "root", "new-val") {
+		.Ok(_) => t.Fail("expected Locked on Set")
+		.Err(e) => ExpectKind(t, e, .Locked, "Set after Lock")
+	}
+	match v.Delete("db", "root") {
+		.Ok(_) => t.Fail("expected Locked on Delete")
+		.Err(e) => ExpectKind(t, e, .Locked, "Delete after Lock")
+	}
+	match v.ListAccounts("db") {
+		.Ok(_) => t.Fail("expected Locked on ListAccounts")
+		.Err(e) => ExpectKind(t, e, .Locked, "ListAccounts after Lock")
+	}
+}
+
+@Test
+fun TestEncryptedFileKeyringLimitsValidationAndNoSecretLeak(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "limits")
+	let vaultPath = path.Path.New(dir).Join("limits.lkrg").AsString()
+	let secret = "SECRET_NEVER_IN_ERR_42"
+	let pw = "MASTER_NEVER_IN_ERR_99"
+	let limits = KeyringLimits{ maxEntries: 2; maxSecretBytes: 8; maxNameBytes: 6 }
+
+	match EncryptedFileKeyring.OpenWithParams("", pw, limits, FastKdf()) {
+		.Ok(_) => t.Fail("expected InvalidInput for empty path")
+		.Err(e) => {
+			ExpectKind(t, e, .InvalidInput, "empty path")
+			AssertNoLeak(t, e, secret, pw)
+		}
+	}
+	match EncryptedFileKeyring.OpenWithParams(dir, pw, limits, FastKdf()) {
+		.Ok(_) => t.Fail("expected InvalidInput for directory path")
+		.Err(e) => {
+			ExpectKind(t, e, .InvalidInput, "dir path")
+			AssertNoLeak(t, e, secret, pw)
+		}
+	}
+	match EncryptedFileKeyring.OpenWithParams(vaultPath, "", limits, FastKdf()) {
+		.Ok(_) => t.Fail("expected InvalidInput for empty password")
+		.Err(e) => ExpectKind(t, e, .InvalidInput, "empty password")
+	}
+	let missingParent = path.Path.New(dir).Join("no-such-dir").Join("v.lkrg").AsString()
+	match EncryptedFileKeyring.OpenWithParams(missingParent, pw, limits, FastKdf()) {
+		.Ok(_) => t.Fail("expected Io for missing parent dir")
+		.Err(e) => {
+			ExpectKind(t, e, .Io, "missing parent")
+			AssertNoLeak(t, e, secret, pw)
+		}
+	}
+
+	let v = match EncryptedFileKeyring.OpenWithParams(vaultPath, pw, limits, FastKdf()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match v.Set("svc", "a1", "12345678") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match v.Set("svc", "a2", "ok") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match v.Set("svc", "a3", secret) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxEntries")
+		.Err(e) => {
+			ExpectKind(t, e, .LimitExceeded, "file maxEntries")
+			AssertNoLeak(t, e, secret, pw)
+		}
+	}
+	match v.Set("svc", "a1", secret) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxSecretBytes")
+		.Err(e) => {
+			ExpectKind(t, e, .LimitExceeded, "file maxSecretBytes")
+			AssertNoLeak(t, e, secret, pw)
+		}
+	}
+	v.Lock()
+
+	// Reopening with smaller maxEntries must return LimitExceeded.
+	match EncryptedFileKeyring.Open(vaultPath, pw, KeyringLimits{ maxEntries: 1; maxSecretBytes: 8; maxNameBytes: 6 }) {
+		.Ok(_) => t.Fail("expected LimitExceeded when reopening with smaller maxEntries")
+		.Err(e) => {
+			ExpectKind(t, e, .LimitExceeded, "reopen smaller maxEntries")
+			AssertNoLeak(t, e, secret, pw)
+		}
+	}
+}
+
+@Test
+fun TestVaultStress200EntriesRoundTrip(t: ^testing.Test) {
+	let limits = KeyringLimits.Default()
+	let kdf = FastKdf()
+	let salt = SliceToByteList(b"fedcba9876543210")
+	let nonce = b"0123456789ab"
+	let header = match EncodeVaultHeader(kdf, salt.AsSlice()) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let key = match DeriveVaultKey("stress-pw", salt.AsSlice(), kdf) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let entries: Map[String, String] = Map[String, String].New()
+	var i: I64 = 0
+	for i < 200 {
+		let svc = "service-" + (i % 10).ToString()
+		let acc = "account-" + i.ToString()
+		let sec = if i == 0 { "" } else { "密钥-token-" + i.ToString() + "-payload-data" }
+		entries.Set(ComposeEntryKey(svc, acc), sec)
+		i += 1
+	}
+	let sealed = match SealVaultEnvelope(header, key, nonce, entries, limits) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let opened = match OpenVaultEnvelope(sealed.AsSlice(), "stress-pw", limits) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(opened.entries.Len(), 200)
+	i = 0
+	for i < 200 {
+		let svc = "service-" + (i % 10).ToString()
+		let acc = "account-" + i.ToString()
+		let want = if i == 0 { "" } else { "密钥-token-" + i.ToString() + "-payload-data" }
+		match opened.entries.Get(ComposeEntryKey(svc, acc)) {
+			.Some(got) => t.Equal(got, want)
+			.None => t.Fail("missing entry " + i.ToString())
+		}
+		i += 1
+	}
+}

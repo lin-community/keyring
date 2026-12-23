@@ -1,0 +1,292 @@
+//! Pure-Lin encrypted secret vault and keyring abstraction.
+//!
+//! Provides the `KeyringBackend` trait (dyn-safe, all `self` receivers), an
+//! in-memory `MemoryKeyring`, and an `EncryptedFileKeyring` backed by Argon2id,
+//! AES-256-GCM (with the binary envelope header authenticated as AAD), a SHA-256
+//! envelope integrity trailer, atomic writes via `grove.fs.WriteAtomic`, and
+//! best-effort in-memory key zeroization on `Lock()`.
+
+/// Error categories returned by keyring backends and vault codecs.
+pub enum KeyringErrorKind {
+	NotFound
+	InvalidInput
+	AuthFailed
+	Corrupted
+	Locked
+	LimitExceeded
+	Io
+}
+
+def KeyringErrorKind {
+	/// Returns a stable string label for the error kind.
+	pub fun Name(self) -> String {
+		match self {
+			.NotFound => "NotFound"
+			.InvalidInput => "InvalidInput"
+			.AuthFailed => "AuthFailed"
+			.Corrupted => "Corrupted"
+			.Locked => "Locked"
+			.LimitExceeded => "LimitExceeded"
+			.Io => "Io"
+		}
+	}
+}
+
+/// Structured error returned by all keyring operations.
+///
+/// Error messages never include plaintext secrets or master passwords.
+pub struct KeyringError {
+	pub kind: KeyringErrorKind
+	pub message: String
+}
+
+def KeyringError {
+	/// Constructs a new `KeyringError`.
+	pub fun New(kind: KeyringErrorKind, message: String) -> KeyringError {
+		KeyringError{ kind: kind; message: message }
+	}
+}
+
+def KeyringError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.Name() + ": " + self.message
+	}
+}
+
+/// Pre-allocation and policy budgets enforced by keyring backends and codecs.
+pub struct KeyringLimits {
+	pub maxEntries: I64 = 4096
+	pub maxSecretBytes: I64 = 65536
+	pub maxNameBytes: I64 = 256
+}
+
+def KeyringLimits {
+	/// Returns the default keyring budgets.
+	pub fun Default() -> KeyringLimits {
+		KeyringLimits{}
+	}
+
+	/// Validates that all budget values are within safe bounds.
+	pub fun Validate(self) -> Unit ! KeyringError {
+		if self.maxEntries <= 0 {
+			return .Err(KeyringError.New(.InvalidInput, "maxEntries must be > 0"))
+		}
+		if self.maxSecretBytes < 0 {
+			return .Err(KeyringError.New(.InvalidInput, "maxSecretBytes must be >= 0"))
+		}
+		if self.maxNameBytes <= 0 {
+			return .Err(KeyringError.New(.InvalidInput, "maxNameBytes must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Argon2id key-derivation parameters stored in the encrypted vault header.
+pub struct VaultKdfParams {
+	pub memoryKiB: U32 = 19456u32
+	pub iterations: U32 = 2u32
+	pub parallelism: U32 = 1u32
+}
+
+/// Minimum allowed Argon2id parameters bound by RFC 9106 and vault DoS limits.
+pub const MAX_VAULT_MEMORY_KIB: U32 = 262144u32
+pub const MAX_VAULT_ITERATIONS: U32 = 64u32
+pub const MAX_VAULT_PARALLELISM: U32 = 16u32
+
+def VaultKdfParams {
+	/// Returns OWASP-recommended Argon2id defaults (`m=19456` KiB, `t=2`, `p=1`).
+	pub fun Default() -> VaultKdfParams {
+		VaultKdfParams{}
+	}
+
+	/// Validates Argon2id parameters against RFC 9106 and anti-DoS ceilings.
+	pub fun Validate(self) -> Unit ! KeyringError {
+		let p = self.parallelism
+		let m = self.memoryKiB
+		let t = self.iterations
+		if p < 1u32 || p > MAX_VAULT_PARALLELISM {
+			return .Err(KeyringError.New(.InvalidInput, "argon2id parallelism out of allowed range"))
+		}
+		if t < 1u32 || t > MAX_VAULT_ITERATIONS {
+			return .Err(KeyringError.New(.InvalidInput, "argon2id iterations out of allowed range"))
+		}
+		if m < 8u32 * p || m > MAX_VAULT_MEMORY_KIB {
+			return .Err(KeyringError.New(.InvalidInput, "argon2id memoryKiB out of allowed range"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Uniform trait for secret storage backends.
+///
+/// All receivers use `self` so backends remain dyn-safe (`dyn KeyringBackend`).
+pub trait KeyringBackend {
+	fun Get(self, service: String, account: String) -> String ! KeyringError
+	fun Set(self, service: String, account: String, secret: String) -> Unit ! KeyringError
+	fun Delete(self, service: String, account: String) -> Bool ! KeyringError
+	fun ListAccounts(self, service: String) -> List[String] ! KeyringError
+}
+
+/// Checks whether a byte slice is valid UTF-8 (RFC 3629 strict).
+pub fun IsValidUtf8(data: Slice[U8]) -> Bool {
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = data[i] as I64
+		if b0 < 0x80 {
+			i += 1
+			continue
+		}
+		if b0 >= 0xC2 && b0 <= 0xDF {
+			if i + 1 >= n { return false }
+			let b1 = data[i + 1] as I64
+			if b1 & 0xC0 != 0x80 { return false }
+			i += 2
+			continue
+		}
+		if b0 >= 0xE0 && b0 <= 0xEF {
+			if i + 2 >= n { return false }
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 { return false }
+			if b0 == 0xE0 && b1 < 0xA0 { return false }
+			if b0 == 0xED && b1 >= 0xA0 { return false }
+			i += 3
+			continue
+		}
+		if b0 >= 0xF0 && b0 <= 0xF4 {
+			if i + 3 >= n { return false }
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			let b3 = data[i + 3] as I64
+			if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 { return false }
+			if b0 == 0xF0 && b1 < 0x90 { return false }
+			if b0 == 0xF4 && b1 >= 0x90 { return false }
+			i += 4
+			continue
+		}
+		return false
+	}
+	true
+}
+
+/// Returns `true` if `s` contains NUL or any ASCII control byte (`0x00..0x1F`, `0x7F`).
+pub fun HasControlByte(s: String) -> Bool {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b < 0x20u8 || b == 0x7fu8 { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates a keyring `service` or `account` identifier.
+pub fun ValidateName(name: String, label: String, maxBytes: I64) -> Unit ! KeyringError {
+	if name.Len() == 0 {
+		return .Err(KeyringError.New(.InvalidInput, label + " must not be empty"))
+	}
+	if name.Len() > maxBytes {
+		return .Err(KeyringError.New(.LimitExceeded, label + " exceeds maxNameBytes"))
+	}
+	if HasControlByte(name) {
+		return .Err(KeyringError.New(.InvalidInput, label + " must not contain NUL or control bytes"))
+	}
+	.Ok(.())
+}
+
+/// Validates a secret value against `maxSecretBytes`.
+pub fun ValidateSecret(secret: String, maxBytes: I64) -> Unit ! KeyringError {
+	if secret.Len() > maxBytes {
+		return .Err(KeyringError.New(.LimitExceeded, "secret exceeds maxSecretBytes"))
+	}
+	.Ok(.())
+}
+
+/// Builds a collision-free internal map key for `(service, account)`.
+///
+/// Safe because validated `service` and `account` values never contain `\0`.
+fun ComposeEntryKey(service: String, account: String) -> String {
+	service + "\0" + account
+}
+
+/// Decoded `(service, account)` pair from a composed entry key.
+struct EntryKeyPair {
+	service: String
+	account: String
+}
+
+/// Splits a composed entry key back into `(service, account)`, or `.None` if malformed.
+fun SplitEntryKey(key: String) -> ?EntryKeyPair {
+	let bs = key.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == 0u8 {
+			let svc = String.FromBytes(bs[0..i])
+			let acc = String.FromBytes(bs[i + 1..bs.Len()])
+			return .Some(EntryKeyPair{ service: svc; account: acc })
+		}
+		i += 1
+	}
+	.None
+}
+
+/// Returns a lexicographically sorted copy of `items` (in-place insertion/merge sort).
+fun SortStringsInPlace(items: List[String]) {
+	let n = items.Len()
+	if n <= 1 { return }
+	var i: I64 = 1
+	for i < n {
+		let cur = items[i]
+		var j = i - 1
+		for j >= 0 && items[j] > cur {
+			items.Set(j + 1, items[j])
+			j -= 1
+		}
+		items.Set(j + 1, cur)
+		i += 1
+	}
+}
+
+/// Lists sorted account names for `service` from an entries map.
+fun CollectServiceAccounts(entries: Map[String, String], service: String) -> List[String] {
+	let prefix = service + "\0"
+	let prefixLen = prefix.Len()
+	let out: List[String] = []
+	let keys = entries.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		if k.StartsWith(prefix) {
+			let bs = k.Bytes()
+			out.Push(String.FromBytes(bs[prefixLen..bs.Len()]))
+		}
+		i += 1
+	}
+	SortStringsInPlace(out)
+	out
+}
+
+/// Converts a `String` into a newly allocated mutable `List[U8]`.
+fun StrToByteList(s: String) -> List[U8] {
+	let bs = s.Bytes()
+	let out: List[U8] = List[U8].WithCapacity(bs.Len())
+	var i: I64 = 0
+	for i < bs.Len() {
+		out.Push(bs[i])
+		i += 1
+	}
+	out
+}
+
+/// Converts a `Slice[U8]` into a newly allocated mutable `List[U8]`.
+fun SliceToByteList(s: Slice[U8]) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(s.Len())
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s[i])
+		i += 1
+	}
+	out
+}

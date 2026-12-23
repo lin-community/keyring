@@ -1,0 +1,459 @@
+//! Pure Sans-IO binary envelope codec and cryptographic primitives for the
+//! versioned `"LKRG"` encrypted vault format.
+//!
+//! Layout (all multi-byte integers are little-endian):
+//! - Header (40 bytes):
+//!   - `[0..4]`   magic `"LKRG"`
+//!   - `[4]`      version (`1`)
+//!   - `[5]`      kdfId (`1` = Argon2id)
+//!   - `[6..8]`   reserved (`0x00, 0x00`)
+//!   - `[8..12]`  memoryKiB (`U32`)
+//!   - `[12..16]` iterations (`U32`)
+//!   - `[16..20]` parallelism (`U32`)
+//!   - `[20..24]` saltLen (`U32`, must be `16`)
+//!   - `[24..40]` salt (16 bytes)
+//! - Nonce (12 bytes): `[40..52]`
+//! - CiphertextLen (4 bytes): `[52..56]` (`U32`, length of `ciphertext || tag`)
+//! - CiphertextWithTag: `[56 .. 56 + ctLen]` (AES-256-GCM; AAD = `bytes[0..56]`)
+//! - Trailer (32 bytes): `SHA-256(bytes[0 .. 56 + ctLen])`
+//!
+//! Tampering with any byte in the header, salt, nonce, length, ciphertext, tag,
+//! or trailer fails the envelope SHA-256 integrity check immediately before key
+//! derivation and returns `KeyringErrorKind.Corrupted`. A valid envelope opened
+//! with the wrong password fails AES-256-GCM authentication and returns
+//! `KeyringErrorKind.AuthFailed`.
+
+import argon2
+import crypto
+import grove.crypto as gcrypto
+import std.hash
+
+const VAULT_MAGIC: Slice[U8] = b"LKRG"
+const VAULT_VERSION: U8 = 1u8
+const VAULT_KDF_ARGON2ID: U8 = 1u8
+
+pub const VAULT_SALT_LEN: I64 = 16
+pub const VAULT_NONCE_LEN: I64 = 12
+pub const VAULT_KEY_LEN: I64 = 32
+const VAULT_TAG_LEN: I64 = 16
+pub const VAULT_HEADER_LEN: I64 = 40
+const VAULT_CT_LEN_FIELD: I64 = 4
+const VAULT_AAD_LEN: I64 = 56
+const VAULT_TRAILER_LEN: I64 = 32
+const VAULT_MIN_SIZE: I64 = 104
+
+struct VaultHeader {
+	kdf: VaultKdfParams
+	salt: List[U8]
+}
+
+struct OpenedVault {
+	header: List[U8]
+	key: List[U8]
+	entries: Map[String, String]
+}
+
+fun PushU32LE(out: List[U8], val: U32) {
+	out.Push((val & 0xFFu32) as U8)
+	out.Push((val >> 8u32 & 0xFFu32) as U8)
+	out.Push((val >> 16u32 & 0xFFu32) as U8)
+	out.Push((val >> 24u32 & 0xFFu32) as U8)
+}
+
+fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
+	let b0 = data[off] as U32
+	let b1 = data[off + 1] as U32
+	let b2 = data[off + 2] as U32
+	let b3 = data[off + 3] as U32
+	b0 | b1 << 8u32 | b2 << 16u32 | b3 << 24u32
+}
+
+/// Computes a safe upper bound on encrypted vault file size for `limits`.
+///
+/// Prevents oversized untrusted files from causing excessive allocations before
+/// envelope validation.
+pub fun MaxVaultFileBytes(limits: KeyringLimits) -> I64 {
+	// Per entry: 3 * 4-byte length prefixes + 2 * maxNameBytes + maxSecretBytes.
+	let entryOverhead = 12
+	let maxName = limits.maxNameBytes
+	let maxSecret = limits.maxSecretBytes
+	// Guard against overflow using 64-bit checks.
+	let cap: I64 = 268435456
+	if maxName > cap || maxSecret > cap { return cap }
+	let perEntry = entryOverhead + maxName + maxName + maxSecret
+	if perEntry <= 0 || limits.maxEntries > (cap - 256) / perEntry { return cap }
+	// Outer framing: header(40) + nonce(12) + ctLen(4) + entryCount(4) + tag(16) + trailer(32) = 108.
+	108 + limits.maxEntries * perEntry
+}
+
+/// Encodes a 40-byte `"LKRG"` version-1 vault header.
+pub fun EncodeVaultHeader(kdf: VaultKdfParams, salt: Slice[U8]) -> List[U8] ! KeyringError {
+	try kdf.Validate()
+	if salt.Len() != VAULT_SALT_LEN {
+		return .Err(KeyringError.New(.InvalidInput, "vault salt must be 16 bytes"))
+	}
+	let out: List[U8] = List[U8].WithCapacity(VAULT_HEADER_LEN)
+	var i: I64 = 0
+	for i < 4 {
+		out.Push(VAULT_MAGIC[i])
+		i += 1
+	}
+	out.Push(VAULT_VERSION)
+	out.Push(VAULT_KDF_ARGON2ID)
+	out.Push(0u8)
+	out.Push(0u8)
+	PushU32LE(out, kdf.memoryKiB)
+	PushU32LE(out, kdf.iterations)
+	PushU32LE(out, kdf.parallelism)
+	PushU32LE(out, VAULT_SALT_LEN as U32)
+	i = 0
+	for i < VAULT_SALT_LEN {
+		out.Push(salt[i])
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun DecodeVaultHeader(data: Slice[U8]) -> VaultHeader ! KeyringError {
+	if data.Len() < VAULT_HEADER_LEN {
+		return .Err(KeyringError.New(.Corrupted, "vault header is truncated"))
+	}
+	var i: I64 = 0
+	for i < 4 {
+		if data[i] != VAULT_MAGIC[i] {
+			return .Err(KeyringError.New(.Corrupted, "invalid vault magic"))
+		}
+		i += 1
+	}
+	if data[4] != VAULT_VERSION {
+		return .Err(KeyringError.New(.Corrupted, "unsupported vault version"))
+	}
+	if data[5] != VAULT_KDF_ARGON2ID {
+		return .Err(KeyringError.New(.Corrupted, "unsupported vault KDF algorithm"))
+	}
+	if data[6] != 0u8 || data[7] != 0u8 {
+		return .Err(KeyringError.New(.Corrupted, "invalid reserved header bytes"))
+	}
+	let memoryKiB = ReadU32LE(data, 8)
+	let iterations = ReadU32LE(data, 12)
+	let parallelism = ReadU32LE(data, 16)
+	let saltLen = ReadU32LE(data, 20)
+	if saltLen != VAULT_SALT_LEN as U32 {
+		return .Err(KeyringError.New(.Corrupted, "invalid vault salt length"))
+	}
+	let kdf = VaultKdfParams{
+		memoryKiB: memoryKiB
+		iterations: iterations
+		parallelism: parallelism
+	}
+	match kdf.Validate() {
+		.Ok(_) => {}
+		.Err(_) => return .Err(KeyringError.New(.Corrupted, "vault KDF parameters out of valid range"))
+	}
+	let salt = SliceToByteList(data[24..VAULT_HEADER_LEN])
+	.Ok(VaultHeader{ kdf: kdf; salt: salt })
+}
+
+/// Derives a 32-byte AES-256 vault key from `masterPassword` and `salt` via Argon2id.
+pub fun DeriveVaultKey(masterPassword: String, salt: Slice[U8], kdf: VaultKdfParams) -> List[U8] ! KeyringError {
+	if masterPassword.Len() == 0 {
+		return .Err(KeyringError.New(.InvalidInput, "master password must not be empty"))
+	}
+	try kdf.Validate()
+	if salt.Len() != VAULT_SALT_LEN {
+		return .Err(KeyringError.New(.InvalidInput, "vault salt must be 16 bytes"))
+	}
+	let params = argon2.Params.New(.Argon2id, kdf.memoryKiB, kdf.iterations, kdf.parallelism, VAULT_KEY_LEN as U32)
+	var pwBytes = StrToByteList(masterPassword)
+	let saltList = SliceToByteList(salt)
+	let res = argon2.DeriveKey(pwBytes, saltList, params)
+	gcrypto.ZeroizeBytes(var pwBytes)
+	match res {
+		.Ok(key) => {
+			if key.Len() != VAULT_KEY_LEN {
+				var k = key
+				gcrypto.ZeroizeBytes(var k)
+				return .Err(KeyringError.New(.Io, "derived key has unexpected length"))
+			}
+			.Ok(key)
+		}
+		.Err(_) => .Err(KeyringError.New(.InvalidInput, "key derivation failed"))
+	}
+}
+
+/// Serializes keyring entries into canonical sorted little-endian binary format.
+pub fun EncodeEntriesPayload(entries: Map[String, String], limits: KeyringLimits) -> List[U8] ! KeyringError {
+	try limits.Validate()
+	let count = entries.Len()
+	if count > limits.maxEntries {
+		return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
+	}
+	let keys = entries.Keys()
+	SortStringsInPlace(keys)
+	var out: List[U8] = List[U8].WithCapacity(4 + count * 32)
+	PushU32LE(out, count as U32)
+	var i: I64 = 0
+	for i < keys.Len() {
+		let composite = keys[i]
+		let pair = match SplitEntryKey(composite) {
+			.Some(p) => p
+			.None => {
+				gcrypto.ZeroizeBytes(var out)
+				return .Err(KeyringError.New(.Corrupted, "malformed internal entry key"))
+			}
+		}
+		let service = pair.service
+		let account = pair.account
+		let secret = match entries.Get(composite) {
+			.Some(s) => s
+			.None => {
+				gcrypto.ZeroizeBytes(var out)
+				return .Err(KeyringError.New(.Corrupted, "missing entry value during encode"))
+			}
+		}
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				gcrypto.ZeroizeBytes(var out)
+				return .Err(e)
+			}
+		}
+		match ValidateName(account, "account", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				gcrypto.ZeroizeBytes(var out)
+				return .Err(e)
+			}
+		}
+		match ValidateSecret(secret, limits.maxSecretBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				gcrypto.ZeroizeBytes(var out)
+				return .Err(e)
+			}
+		}
+		let svcBytes = service.Bytes()
+		let accBytes = account.Bytes()
+		let secBytes = secret.Bytes()
+		PushU32LE(out, svcBytes.Len() as U32)
+		var j: I64 = 0
+		for j < svcBytes.Len() {
+			out.Push(svcBytes[j])
+			j += 1
+		}
+		PushU32LE(out, accBytes.Len() as U32)
+		j = 0
+		for j < accBytes.Len() {
+			out.Push(accBytes[j])
+			j += 1
+		}
+		PushU32LE(out, secBytes.Len() as U32)
+		j = 0
+		for j < secBytes.Len() {
+			out.Push(secBytes[j])
+			j += 1
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Parses and strictly validates decrypted vault payload bytes into an entries map.
+pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Map[String, String] ! KeyringError {
+	try limits.Validate()
+	let n = plaintext.Len()
+	if n < 4 {
+		return .Err(KeyringError.New(.Corrupted, "vault payload is truncated"))
+	}
+	let count = ReadU32LE(plaintext, 0) as I64
+	if count < 0 || count > limits.maxEntries {
+		return .Err(KeyringError.New(.LimitExceeded, "vault entry count exceeds maxEntries"))
+	}
+	let entries: Map[String, String] = Map[String, String].New()
+	var off: I64 = 4
+	var i: I64 = 0
+	for i < count {
+		if off + 4 > n {
+			return .Err(KeyringError.New(.Corrupted, "vault payload truncated at service length"))
+		}
+		let svcLen = ReadU32LE(plaintext, off) as I64
+		off += 4
+		if svcLen <= 0 || svcLen > limits.maxNameBytes || svcLen > n - off {
+			return .Err(KeyringError.New(.Corrupted, "invalid service length in vault payload"))
+		}
+		let svcSlice = plaintext[off..off + svcLen]
+		if !IsValidUtf8(svcSlice) {
+			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 service name in vault payload"))
+		}
+		let service = String.FromBytes(svcSlice)
+		if HasControlByte(service) {
+			return .Err(KeyringError.New(.Corrupted, "service name contains forbidden control byte"))
+		}
+		off += svcLen
+
+		if off + 4 > n {
+			return .Err(KeyringError.New(.Corrupted, "vault payload truncated at account length"))
+		}
+		let accLen = ReadU32LE(plaintext, off) as I64
+		off += 4
+		if accLen <= 0 || accLen > limits.maxNameBytes || accLen > n - off {
+			return .Err(KeyringError.New(.Corrupted, "invalid account length in vault payload"))
+		}
+		let accSlice = plaintext[off..off + accLen]
+		if !IsValidUtf8(accSlice) {
+			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 account name in vault payload"))
+		}
+		let account = String.FromBytes(accSlice)
+		if HasControlByte(account) {
+			return .Err(KeyringError.New(.Corrupted, "account name contains forbidden control byte"))
+		}
+		off += accLen
+
+		if off + 4 > n {
+			return .Err(KeyringError.New(.Corrupted, "vault payload truncated at secret length"))
+		}
+		let secLen = ReadU32LE(plaintext, off) as I64
+		off += 4
+		if secLen < 0 || secLen > limits.maxSecretBytes || secLen > n - off {
+			return .Err(KeyringError.New(.Corrupted, "invalid secret length in vault payload"))
+		}
+		let secSlice = plaintext[off..off + secLen]
+		if !IsValidUtf8(secSlice) {
+			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 secret value in vault payload"))
+		}
+		let secret = String.FromBytes(secSlice)
+		off += secLen
+
+		let composite = ComposeEntryKey(service, account)
+		match entries.Get(composite) {
+			.Some(_) => return .Err(KeyringError.New(.Corrupted, "duplicate entry in vault payload"))
+			.None => {}
+		}
+		entries.Set(composite, secret)
+		i += 1
+	}
+	if off != n {
+		return .Err(KeyringError.New(.Corrupted, "unexpected trailing bytes in vault payload"))
+	}
+	.Ok(entries)
+}
+
+/// Seals `entries` into a complete `"LKRG"` binary envelope using AES-256-GCM.
+///
+/// Binds `header || nonce || ctWithTagLen` (56 bytes) as AAD and appends a
+/// 32-byte SHA-256 envelope integrity trailer.
+pub fun SealVaultEnvelope(header: List[U8], key: List[U8], nonce: Slice[U8], entries: Map[String, String], limits: KeyringLimits) -> List[U8] ! KeyringError {
+	if header.Len() != VAULT_HEADER_LEN {
+		return .Err(KeyringError.New(.InvalidInput, "vault header must be 40 bytes"))
+	}
+	if key.Len() != VAULT_KEY_LEN {
+		return .Err(KeyringError.New(.InvalidInput, "vault key must be 32 bytes"))
+	}
+	if nonce.Len() != VAULT_NONCE_LEN {
+		return .Err(KeyringError.New(.InvalidInput, "vault nonce must be 12 bytes"))
+	}
+	var plaintext = try EncodeEntriesPayload(entries, limits)
+	let ctWithTagLen = plaintext.Len() + VAULT_TAG_LEN
+	if ctWithTagLen > 2147483647 {
+		gcrypto.ZeroizeBytes(var plaintext)
+		return .Err(KeyringError.New(.LimitExceeded, "vault payload exceeds envelope size limit"))
+	}
+
+	// Build 56-byte AAD: header(40) || nonce(12) || ctWithTagLen(4).
+	let aad: List[U8] = List[U8].WithCapacity(VAULT_AAD_LEN)
+	var i: I64 = 0
+	for i < VAULT_HEADER_LEN {
+		aad.Push(header[i])
+		i += 1
+	}
+	i = 0
+	for i < VAULT_NONCE_LEN {
+		aad.Push(nonce[i])
+		i += 1
+	}
+	PushU32LE(aad, ctWithTagLen as U32)
+
+	let nonceList = SliceToByteList(nonce)
+	let sealedRes = crypto.AesGcmSeal(key, nonceList, plaintext, aad)
+	gcrypto.ZeroizeBytes(var plaintext)
+
+	let ctWithTag = match sealedRes {
+		.Ok(ct) => ct
+		.Err(_) => return .Err(KeyringError.New(.Io, "vault encryption failed"))
+	}
+	if ctWithTag.Len() != ctWithTagLen {
+		return .Err(KeyringError.New(.Io, "vault encryption produced unexpected length"))
+	}
+
+	let totalLen = VAULT_AAD_LEN + ctWithTagLen + VAULT_TRAILER_LEN
+	let out: List[U8] = List[U8].WithCapacity(totalLen)
+	i = 0
+	for i < VAULT_AAD_LEN {
+		out.Push(aad[i])
+		i += 1
+	}
+	i = 0
+	for i < ctWithTag.Len() {
+		out.Push(ctWithTag[i])
+		i += 1
+	}
+	let digest = hash.Sha256(out.AsSlice())
+	i = 0
+	for i < VAULT_TRAILER_LEN {
+		out.Push(digest[i])
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Validates, authenticates, and decrypts a complete `"LKRG"` binary envelope.
+fun OpenVaultEnvelope(raw: Slice[U8], masterPassword: String, limits: KeyringLimits) -> OpenedVault ! KeyringError {
+	if masterPassword.Len() == 0 {
+		return .Err(KeyringError.New(.InvalidInput, "master password must not be empty"))
+	}
+	try limits.Validate()
+	let total = raw.Len()
+	if total < VAULT_MIN_SIZE {
+		return .Err(KeyringError.New(.Corrupted, "vault file is truncated"))
+	}
+	let hdr = try DecodeVaultHeader(raw[0..VAULT_HEADER_LEN])
+	let ctLen = ReadU32LE(raw, VAULT_HEADER_LEN + VAULT_NONCE_LEN) as I64
+	if ctLen < VAULT_TAG_LEN || ctLen > total - VAULT_AAD_LEN - VAULT_TRAILER_LEN {
+		return .Err(KeyringError.New(.Corrupted, "vault ciphertext length field is invalid"))
+	}
+	let bodyEnd = VAULT_AAD_LEN + ctLen
+	if bodyEnd + VAULT_TRAILER_LEN != total {
+		return .Err(KeyringError.New(.Corrupted, "vault file has unexpected trailing bytes"))
+	}
+	// Verify SHA-256 trailer over the full ciphertext envelope BEFORE running Argon2id.
+	let expectedDigest = hash.Sha256(raw[0..bodyEnd])
+	let actualTrailer = raw[bodyEnd..total]
+	if !gcrypto.ConstantTimeEqual(expectedDigest.AsSlice(), actualTrailer) {
+		return .Err(KeyringError.New(.Corrupted, "vault integrity checksum mismatch"))
+	}
+
+	var key = try DeriveVaultKey(masterPassword, hdr.salt.AsSlice(), hdr.kdf)
+	let aad = SliceToByteList(raw[0..VAULT_AAD_LEN])
+	let nonce = SliceToByteList(raw[VAULT_HEADER_LEN..VAULT_HEADER_LEN + VAULT_NONCE_LEN])
+	let ctWithTag = SliceToByteList(raw[VAULT_AAD_LEN..bodyEnd])
+
+	var plaintext = match crypto.AesGcmOpen(key, nonce, ctWithTag, aad) {
+		.Ok(pt) => pt
+		.Err(_) => {
+			gcrypto.ZeroizeBytes(var key)
+			return .Err(KeyringError.New(.AuthFailed, "vault authentication failed"))
+		}
+	}
+
+	let entriesRes = DecodeEntriesPayload(plaintext.AsSlice(), limits)
+	gcrypto.ZeroizeBytes(var plaintext)
+	let entries = match entriesRes {
+		.Ok(e) => e
+		.Err(e) => {
+			gcrypto.ZeroizeBytes(var key)
+			return .Err(e)
+		}
+	}
+	let headerBytes = SliceToByteList(raw[0..VAULT_HEADER_LEN])
+	.Ok(OpenedVault{ header: headerBytes; key: key; entries: entries })
+}

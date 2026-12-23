@@ -1,0 +1,13 @@
+[package]
+name = "keyring"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure-Lin encrypted secret vault and keyring abstraction using Argon2id and AES-256-GCM with atomic writes and zeroization."
+description_zh = "纯 Lin 加密凭据保险库与 Keyring 抽象，基于 Argon2id 与 AES-256-GCM，支持原子落盘与内存密钥清零。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/crypto" = ">=0.1.8"
+"lin-community/argon2" = ">=0.1.1"
+"lin-community/grove" = ">=0.3.3"

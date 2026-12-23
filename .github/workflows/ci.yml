@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "0.20.2"
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin 0.20.2 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lin 0.20.2 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify toolchain
+        run: lin --version
+
+      - name: Fetch dependencies
+        run: lin fetch .
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Type check
+        run: lin check --deny-warnings .
+
+      - name: Run tests (verbose)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp)
+          if command -v timeout >/dev/null 2>&1; then
+            if ! timeout 120 lin test --no-cache -v . 2>&1 | tee "$tmp"; then
+              rm -f "$tmp"
+              exit 1
+            fi
+          else
+            if ! lin test --no-cache -v . 2>&1 | tee "$tmp"; then
+              rm -f "$tmp"
+              exit 1
+            fi
+          fi
+          passed=$(sed -n 's/^\([0-9][0-9]*\) passed.*/\1/p' "$tmp" | tail -n 1)
+          rm -f "$tmp"
+          if [ -z "$passed" ] || [ "$passed" -le 0 ]; then
+            echo "::error::keyring ran no tests"
+            exit 1
+          fi
+
+      - name: Race tests (Linux)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race -v .
+
+      - name: Pure-Lin boundary & hygiene check (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|\bunsafe\b|\bcurl\b|\bstty\b' src/ --exclude='*_test.lin'; then
+            echo "::error::non-pure or unsafe construct found in src/"
+            exit 1
+          fi
+          if grep -rnE '(/Use[r]s/|/ho[m]e/|mogu[d]/lin|path\s*=)' . --exclude-dir=.git --exclude-dir=.lin --exclude-dir=.github; then
+            echo "::error::hardcoded local path or path dependency found"
+            exit 1
+          fi

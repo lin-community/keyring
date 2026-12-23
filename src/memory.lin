@@ -1,0 +1,159 @@
+//! Thread-safe in-memory keyring backend.
+//!
+//! Stores entries inside a heap-boxed `MemKeyringState` protected by a sibling
+//! `Channel[Bool](1)` mutex lock (C4 / C7).
+
+struct MemKeyringState {
+	entries: Map[String, String]
+	limits: KeyringLimits
+}
+
+fun NewMutexChannel() -> Channel[Bool] {
+	let ch: Channel[Bool] = Channel[Bool].New(1)
+	_ = ch.TrySend(true)
+	ch
+}
+
+fun AcquireLock(ch: Channel[Bool]) {
+	_ = <-ch
+}
+
+fun ReleaseLock(ch: Channel[Bool]) {
+	match ch <- true {
+		.Ok(_) => {}
+		.Err(_) => {}
+	}
+}
+
+/// In-memory `KeyringBackend` suitable for tests, ephemeral sessions, and caching.
+pub struct MemoryKeyring {
+	state: ^MemKeyringState
+	lock: Channel[Bool]
+}
+
+def MemoryKeyring {
+	/// Creates a new empty `MemoryKeyring` with `KeyringLimits.Default()`.
+	pub fun New() -> MemoryKeyring {
+		let entries: Map[String, String] = Map[String, String].New()
+		let st = box MemKeyringState{ entries: entries; limits: KeyringLimits.Default() }
+		MemoryKeyring{ state: st; lock: NewMutexChannel() }
+	}
+
+	/// Creates a new empty `MemoryKeyring` enforcing custom `limits`.
+	pub fun NewWithLimits(limits: KeyringLimits) -> MemoryKeyring ! KeyringError {
+		try limits.Validate()
+		let entries: Map[String, String] = Map[String, String].New()
+		let st = box MemKeyringState{ entries: entries; limits: limits }
+		.Ok(MemoryKeyring{ state: st; lock: NewMutexChannel() })
+	}
+}
+
+def MemoryKeyring: KeyringBackend {
+	pub fun Get(self, service: String, account: String) -> String ! KeyringError {
+		AcquireLock(self.lock)
+		let limits = (*self.state).limits
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		match ValidateName(account, "account", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		let key = ComposeEntryKey(service, account)
+		let res: String ! KeyringError = match (*self.state).entries.Get(key) {
+			.Some(val) => .Ok(val)
+			.None => .Err(KeyringError.New(.NotFound, "entry not found"))
+		}
+		ReleaseLock(self.lock)
+		res
+	}
+
+	pub fun Set(self, service: String, account: String, secret: String) -> Unit ! KeyringError {
+		AcquireLock(self.lock)
+		let limits = (*self.state).limits
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		match ValidateName(account, "account", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		match ValidateSecret(secret, limits.maxSecretBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		let key = ComposeEntryKey(service, account)
+		let exists = match (*self.state).entries.Get(key) {
+			.Some(_) => true
+			.None => false
+		}
+		if !exists && (*self.state).entries.Len() >= limits.maxEntries {
+			ReleaseLock(self.lock)
+			return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
+		}
+		(*self.state).entries.Set(key, secret)
+		ReleaseLock(self.lock)
+		.Ok(.())
+	}
+
+	pub fun Delete(self, service: String, account: String) -> Bool ! KeyringError {
+		AcquireLock(self.lock)
+		let limits = (*self.state).limits
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		match ValidateName(account, "account", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		let key = ComposeEntryKey(service, account)
+		let existed = match (*self.state).entries.Get(key) {
+			.Some(_) => true
+			.None => false
+		}
+		if existed {
+			_ = (*self.state).entries.Delete(key)
+		}
+		ReleaseLock(self.lock)
+		.Ok(existed)
+	}
+
+	pub fun ListAccounts(self, service: String) -> List[String] ! KeyringError {
+		AcquireLock(self.lock)
+		let limits = (*self.state).limits
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		let accounts = CollectServiceAccounts((*self.state).entries, service)
+		ReleaseLock(self.lock)
+		.Ok(accounts)
+	}
+}

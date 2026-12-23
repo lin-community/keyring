@@ -1,0 +1,102 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BuildBenchEntries(count: I64) -> Map[String, String] {
+	let entries: Map[String, String] = Map[String, String].New()
+	var i: I64 = 0
+	for i < count {
+		let svc = "svc-" + (i % 10).ToString()
+		let acc = "account-" + i.ToString()
+		let sec = "secret-token-value-" + i.ToString() + "-0123456789abcdef"
+		entries.Set(ComposeEntryKey(svc, acc), sec)
+		i += 1
+	}
+	entries
+}
+
+@Bench
+fun BenchMemoryKeyringGetSet(b: ^testing.Bench) {
+	let mem = MemoryKeyring.New()
+	let i = box 0
+	b.Iter(() => {
+		let n = *i
+		let acc = "acc-" + (n % 64).ToString()
+		let sec = "val-" + n.ToString()
+		_ = mem.Set("bench-svc", acc, sec)
+		let got = match mem.Get("bench-svc", acc) {
+			.Ok(s) => s.Len()
+			.Err(_) => 0
+		}
+		b.Keep(got)
+		*i = n + 1
+	})
+}
+
+@Bench
+fun BenchVaultSeal100Entries(b: ^testing.Bench) {
+	let limits = KeyringLimits.Default()
+	let kdf = VaultKdfParams{ memoryKiB: 64u32; iterations: 1u32; parallelism: 1u32 }
+	let salt = b"0123456789abcdef"
+	let nonce = b"abcdefghijkl"
+	let emptyBytes: List[U8] = []
+	let header = match EncodeVaultHeader(kdf, salt) {
+		.Ok(h) => h
+		.Err(_) => emptyBytes
+	}
+	let key = match DeriveVaultKey("bench-password", salt, kdf) {
+		.Ok(k) => k
+		.Err(_) => emptyBytes
+	}
+	let entries = BuildBenchEntries(100)
+	b.Iter(() => {
+		let res = match SealVaultEnvelope(header, key, nonce, entries, limits) {
+			.Ok(env) => env.Len()
+			.Err(_) => 0
+		}
+		b.Keep(res)
+	})
+}
+
+@Bench
+fun BenchVaultOpen100Entries(b: ^testing.Bench) {
+	let limits = KeyringLimits.Default()
+	let kdf = VaultKdfParams{ memoryKiB: 64u32; iterations: 1u32; parallelism: 1u32 }
+	let salt = b"0123456789abcdef"
+	let nonce = b"abcdefghijkl"
+	let emptyBytes: List[U8] = []
+	let header = match EncodeVaultHeader(kdf, salt) {
+		.Ok(h) => h
+		.Err(_) => emptyBytes
+	}
+	let key = match DeriveVaultKey("bench-password", salt, kdf) {
+		.Ok(k) => k
+		.Err(_) => emptyBytes
+	}
+	let entries = BuildBenchEntries(100)
+	let sealed = match SealVaultEnvelope(header, key, nonce, entries, limits) {
+		.Ok(env) => env
+		.Err(_) => emptyBytes
+	}
+	b.SetBytes(sealed.Len())
+	b.Iter(() => {
+		let count = match OpenVaultEnvelope(sealed.AsSlice(), "bench-password", limits) {
+			.Ok(opened) => opened.entries.Len()
+			.Err(_) => 0
+		}
+		b.Keep(count)
+	})
+}
+
+@Bench
+fun BenchDeriveVaultKeyFast(b: ^testing.Bench) {
+	let kdf = VaultKdfParams{ memoryKiB: 64u32; iterations: 1u32; parallelism: 1u32 }
+	let salt = b"0123456789abcdef"
+	b.Iter(() => {
+		let len = match DeriveVaultKey("bench-password", salt, kdf) {
+			.Ok(k) => k.Len()
+			.Err(_) => 0
+		}
+		b.Keep(len)
+	})
+}

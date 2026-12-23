@@ -1,0 +1,361 @@
+//! File-backed encrypted keyring using Argon2id, AES-256-GCM, and atomic writes.
+//!
+//! Uses `grove.fs.WriteAtomic` for crash-safe persistence (write temp file ->
+//! `Sync()` -> `Close()` -> `Rename`). Note C17 (`#ISSUE-065`): on Linux under
+//! `Lin 0.20.2`, `File.Sync()` calls `fflush` rather than `fsync`.
+
+@file:When(BuildTarget.HAS_FS)
+
+import argon2
+import grove.crypto as gcrypto
+import grove.fs as gfs
+import std.fs
+import std.rand
+
+struct EncryptedVaultState {
+	path: String
+	header: List[U8]
+	key: List[U8]
+	entries: Map[String, String]
+	limits: KeyringLimits
+	locked: Bool
+}
+
+/// Encrypted local secret vault implementing `KeyringBackend`.
+///
+/// The derived 32-byte AES-256 key is held in memory only while unlocked.
+/// Calling `Lock()` wipes the key bytes with `grove.crypto.ZeroizeBytes` and
+/// clears cached entries; subsequent operations return `KeyringErrorKind.Locked`.
+pub struct EncryptedFileKeyring {
+	state: ^EncryptedVaultState
+	lock: Channel[Bool]
+}
+
+fun ValidateVaultPath(path: String) -> Unit ! KeyringError {
+	if path.Len() == 0 {
+		return .Err(KeyringError.New(.InvalidInput, "vault path must not be empty"))
+	}
+	let bs = path.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == 0u8 {
+			return .Err(KeyringError.New(.InvalidInput, "vault path must not contain NUL byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ReadBoundedVaultFile(path: String, maxBytes: I64) -> List[U8] ! KeyringError {
+	var file = match fs.File.Open(path) {
+		.Ok(f) => f
+		.Err(e) => return .Err(KeyringError.New(.Io, "failed to open vault file: " + e.ToString()))
+	}
+	let out: List[U8] = []
+	let chunk: List[U8] = List[U8].WithCapacity(16384)
+	var readErr: ?KeyringError = .None
+	for true {
+		chunk.Clear()
+		match file.Read(chunk, 16384) {
+			.Ok(n) => {
+				if n == 0 { break }
+				if out.Len() + n > maxBytes {
+					readErr = .Some(KeyringError.New(.LimitExceeded, "vault file exceeds maximum allowed size"))
+					break
+				}
+				var i: I64 = 0
+				for i < n {
+					out.Push(chunk[i])
+					i += 1
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted { continue }
+				readErr = .Some(KeyringError.New(.Io, "failed to read vault file: " + e.ToString()))
+				break
+			}
+		}
+	}
+	file.Close()
+	match readErr {
+		.Some(e) => .Err(e)
+		.None => .Ok(out)
+	}
+}
+
+fun GenerateVaultNonce() -> List[U8] ! KeyringError {
+	match rand.RandomBytes(VAULT_NONCE_LEN) {
+		.Ok(bs) => {
+			if bs.Len() != VAULT_NONCE_LEN {
+				return .Err(KeyringError.New(.Io, "OS CSPRNG returned unexpected nonce length"))
+			}
+			.Ok(bs)
+		}
+		.Err(_) => .Err(KeyringError.New(.Io, "OS CSPRNG failed to generate nonce"))
+	}
+}
+
+fun PersistEntriesAtomic(path: String, header: List[U8], key: List[U8], entries: Map[String, String], limits: KeyringLimits) -> Unit ! KeyringError {
+	let nonce = try GenerateVaultNonce()
+	let envelope = try SealVaultEnvelope(header, key, nonce.AsSlice(), entries, limits)
+	match gfs.WriteAtomic(path, envelope.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(KeyringError.New(.Io, "atomic vault write failed: " + e.ToString()))
+	}
+}
+
+fun CloneEntriesMap(src: Map[String, String]) -> Map[String, String] {
+	let dst: Map[String, String] = Map[String, String].New()
+	let keys = src.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		match src.Get(k) {
+			.Some(v) => dst.Set(k, v)
+			.None => {}
+		}
+		i += 1
+	}
+	dst
+}
+
+def EncryptedFileKeyring {
+	/// Opens an existing encrypted vault at `path`, or creates a new one using
+	/// OWASP default Argon2id parameters (`m=19456` KiB, `t=2`, `p=1`).
+	pub fun Open(path: String, masterPassword: String, limits: KeyringLimits) -> EncryptedFileKeyring ! KeyringError {
+		EncryptedFileKeyring.OpenWithParams(path, masterPassword, limits, VaultKdfParams.Default())
+	}
+
+	/// Opens an existing encrypted vault at `path`, or creates a new one with
+	/// explicit Argon2id `kdfParams` (existing vaults always honor their header params).
+	pub fun OpenWithParams(path: String, masterPassword: String, limits: KeyringLimits, kdfParams: VaultKdfParams) -> EncryptedFileKeyring ! KeyringError {
+		try ValidateVaultPath(path)
+		if masterPassword.Len() == 0 {
+			return .Err(KeyringError.New(.InvalidInput, "master password must not be empty"))
+		}
+		try limits.Validate()
+		try kdfParams.Validate()
+
+		let maxBytes = MaxVaultFileBytes(limits)
+		let statRes = fs.Stat(path)
+		match statRes {
+			.Ok(meta) => {
+				if meta.isDir {
+					return .Err(KeyringError.New(.InvalidInput, "vault path is a directory"))
+				}
+				if meta.size > maxBytes {
+					return .Err(KeyringError.New(.LimitExceeded, "vault file exceeds maximum allowed size"))
+				}
+				let raw = try ReadBoundedVaultFile(path, maxBytes)
+				let opened = try OpenVaultEnvelope(raw.AsSlice(), masterPassword, limits)
+				let st = box EncryptedVaultState{
+					path: path
+					header: opened.header
+					key: opened.key
+					entries: opened.entries
+					limits: limits
+					locked: false
+				}
+				.Ok(EncryptedFileKeyring{ state: st; lock: NewMutexChannel() })
+			}
+			.Err(e) => {
+				if e.kind != .NotFound {
+					return .Err(KeyringError.New(.Io, "failed to stat vault path: " + e.ToString()))
+				}
+				let salt = match argon2.GenerateSalt(VAULT_SALT_LEN) {
+					.Ok(s) => s
+					.Err(_) => return .Err(KeyringError.New(.Io, "failed to generate vault salt"))
+				}
+				let header = try EncodeVaultHeader(kdfParams, salt.AsSlice())
+				var key = try DeriveVaultKey(masterPassword, salt.AsSlice(), kdfParams)
+				let empty: Map[String, String] = Map[String, String].New()
+				match PersistEntriesAtomic(path, header, key, empty, limits) {
+					.Ok(_) => {}
+					.Err(err) => {
+						gcrypto.ZeroizeBytes(var key)
+						return .Err(err)
+					}
+				}
+				let st = box EncryptedVaultState{
+					path: path
+					header: header
+					key: key
+					entries: empty
+					limits: limits
+					locked: false
+				}
+				.Ok(EncryptedFileKeyring{ state: st; lock: NewMutexChannel() })
+			}
+		}
+	}
+
+	/// Locks the vault and wipes the in-memory derived key with `grove.crypto.ZeroizeBytes`.
+	///
+	/// Calling `Lock()` multiple times is safe and idempotent. Subsequent calls
+	/// to `Get`, `Set`, `Delete`, and `ListAccounts` return `KeyringErrorKind.Locked`.
+	pub fun Lock(self) {
+		AcquireLock(self.lock)
+		if !(*self.state).locked {
+			gcrypto.ZeroizeBytes(var (*self.state).key)
+			(*self.state).entries = Map[String, String].New()
+			(*self.state).locked = true
+		}
+		ReleaseLock(self.lock)
+	}
+
+	/// Returns `true` if this vault handle has been locked.
+	pub fun IsLocked(self) -> Bool {
+		AcquireLock(self.lock)
+		let locked = (*self.state).locked
+		ReleaseLock(self.lock)
+		locked
+	}
+}
+
+def EncryptedFileKeyring: KeyringBackend {
+	pub fun Get(self, service: String, account: String) -> String ! KeyringError {
+		AcquireLock(self.lock)
+		if (*self.state).locked {
+			ReleaseLock(self.lock)
+			return .Err(KeyringError.New(.Locked, "keyring is locked"))
+		}
+		let limits = (*self.state).limits
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		match ValidateName(account, "account", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		let key = ComposeEntryKey(service, account)
+		let res: String ! KeyringError = match (*self.state).entries.Get(key) {
+			.Some(val) => .Ok(val)
+			.None => .Err(KeyringError.New(.NotFound, "entry not found"))
+		}
+		ReleaseLock(self.lock)
+		res
+	}
+
+	pub fun Set(self, service: String, account: String, secret: String) -> Unit ! KeyringError {
+		AcquireLock(self.lock)
+		if (*self.state).locked {
+			ReleaseLock(self.lock)
+			return .Err(KeyringError.New(.Locked, "keyring is locked"))
+		}
+		let limits = (*self.state).limits
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		match ValidateName(account, "account", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		match ValidateSecret(secret, limits.maxSecretBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		let entryKey = ComposeEntryKey(service, account)
+		let exists = match (*self.state).entries.Get(entryKey) {
+			.Some(_) => true
+			.None => false
+		}
+		if !exists && (*self.state).entries.Len() >= limits.maxEntries {
+			ReleaseLock(self.lock)
+			return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
+		}
+		let candidate = CloneEntriesMap((*self.state).entries)
+		candidate.Set(entryKey, secret)
+		match PersistEntriesAtomic((*self.state).path, (*self.state).header, (*self.state).key, candidate, limits) {
+			.Ok(_) => {
+				(*self.state).entries = candidate
+				ReleaseLock(self.lock)
+				.Ok(.())
+			}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				.Err(e)
+			}
+		}
+	}
+
+	pub fun Delete(self, service: String, account: String) -> Bool ! KeyringError {
+		AcquireLock(self.lock)
+		if (*self.state).locked {
+			ReleaseLock(self.lock)
+			return .Err(KeyringError.New(.Locked, "keyring is locked"))
+		}
+		let limits = (*self.state).limits
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		match ValidateName(account, "account", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		let entryKey = ComposeEntryKey(service, account)
+		let exists = match (*self.state).entries.Get(entryKey) {
+			.Some(_) => true
+			.None => false
+		}
+		if !exists {
+			ReleaseLock(self.lock)
+			return .Ok(false)
+		}
+		let candidate = CloneEntriesMap((*self.state).entries)
+		_ = candidate.Delete(entryKey)
+		match PersistEntriesAtomic((*self.state).path, (*self.state).header, (*self.state).key, candidate, limits) {
+			.Ok(_) => {
+				(*self.state).entries = candidate
+				ReleaseLock(self.lock)
+				.Ok(true)
+			}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				.Err(e)
+			}
+		}
+	}
+
+	pub fun ListAccounts(self, service: String) -> List[String] ! KeyringError {
+		AcquireLock(self.lock)
+		if (*self.state).locked {
+			ReleaseLock(self.lock)
+			return .Err(KeyringError.New(.Locked, "keyring is locked"))
+		}
+		let limits = (*self.state).limits
+		match ValidateName(service, "service", limits.maxNameBytes) {
+			.Ok(_) => {}
+			.Err(e) => {
+				ReleaseLock(self.lock)
+				return .Err(e)
+			}
+		}
+		let accounts = CollectServiceAccounts((*self.state).entries, service)
+		ReleaseLock(self.lock)
+		.Ok(accounts)
+	}
+}

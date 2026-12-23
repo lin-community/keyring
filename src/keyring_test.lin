@@ -1,0 +1,362 @@
+@file:When(BuildTarget.IS_TEST)
+
+import crypto
+import grove.crypto as gcrypto
+import std.fs
+import std.hash
+import std.path
+import std.testing
+
+fun UniqueTestDir(t: ^testing.Test, tag: String) -> String {
+	let dir = path.Path.New(t.TempDir()).Join("keyring-" + tag).AsString()
+	match fs.EnsureDir(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("EnsureDir failed: " + e.ToString())
+	}
+	dir
+}
+
+fun FastKdf() -> VaultKdfParams {
+	VaultKdfParams{ memoryKiB: 64u32; iterations: 2u32; parallelism: 1u32 }
+}
+
+fun ExpectKind(t: ^testing.Test, err: KeyringError, want: KeyringErrorKind, label: String) {
+	let got = err.kind.Name()
+	let exp = want.Name()
+	t.Equal(got, exp, label + ": got " + err.ToString())
+}
+
+fun AssertNoLeak(t: ^testing.Test, err: KeyringError, secret: String, password: String) {
+	let msg = err.ToString()
+	if secret.Len() > 0 {
+		t.Assert(!msg.Contains(secret), "error leaked secret value")
+	}
+	if password.Len() > 0 {
+		t.Assert(!msg.Contains(password), "error leaked master password")
+	}
+}
+
+fun ResealRawWithValidTrailer(raw: List[U8]) -> List[U8] {
+	let bodyEnd = raw.Len() - VAULT_TRAILER_LEN
+	let out: List[U8] = List[U8].WithCapacity(raw.Len())
+	var i: I64 = 0
+	for i < bodyEnd {
+		out.Push(raw[i])
+		i += 1
+	}
+	let digest = hash.Sha256(out.AsSlice())
+	i = 0
+	for i < VAULT_TRAILER_LEN {
+		out.Push(digest[i])
+		i += 1
+	}
+	out
+}
+
+fun SealCustomPlaintextEnvelope(header: List[U8], key: List[U8], nonce: Slice[U8], plaintext: List[U8]) -> List[U8] {
+	let ctLen = plaintext.Len() + VAULT_TAG_LEN
+	let aad: List[U8] = List[U8].WithCapacity(VAULT_AAD_LEN)
+	var i: I64 = 0
+	for i < VAULT_HEADER_LEN {
+		aad.Push(header[i])
+		i += 1
+	}
+	i = 0
+	for i < VAULT_NONCE_LEN {
+		aad.Push(nonce[i])
+		i += 1
+	}
+	PushU32LE(aad, ctLen as U32)
+	let nonceList = SliceToByteList(nonce)
+	let emptyCt: List[U8] = []
+	let ct = match crypto.AesGcmSeal(key, nonceList, plaintext, aad) {
+		.Ok(c) => c
+		.Err(_) => emptyCt
+	}
+	let out: List[U8] = List[U8].WithCapacity(VAULT_AAD_LEN + ct.Len() + VAULT_TRAILER_LEN)
+	i = 0
+	for i < VAULT_AAD_LEN {
+		out.Push(aad[i])
+		i += 1
+	}
+	i = 0
+	for i < ct.Len() {
+		out.Push(ct[i])
+		i += 1
+	}
+	let digest = hash.Sha256(out.AsSlice())
+	i = 0
+	for i < VAULT_TRAILER_LEN {
+		out.Push(digest[i])
+		i += 1
+	}
+	out
+}
+
+fun ReadU32LETest(data: Slice[U8], off: I64) -> U32 {
+	ReadU32LE(data, off)
+}
+
+// Keep concurrent --race test first in the file (C19).
+@Test
+fun TestConcurrentMemoryAndFileKeyringRace(t: ^testing.Test) {
+	let mem = MemoryKeyring.New()
+	let doneMem: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let id = w
+		let kr = mem
+		doneMem.Push(spawn {
+			var ok = true
+			let svc = "svc-" + id.ToString()
+			var i: I64 = 0
+			for i < 200 {
+				let acc = "acc-" + (i % 16).ToString()
+				let sec = "sec-" + id.ToString() + "-" + i.ToString()
+				match kr.Set(svc, acc, sec) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match kr.Get(svc, acc) {
+					.Ok(v) => {
+						if v != sec {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match kr.ListAccounts(svc) {
+					.Ok(list) => {
+						if list.Len() == 0 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if i % 20 == 19 {
+					match kr.Delete(svc, acc) {
+						.Ok(deleted) => {
+							if !deleted {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				i += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	for f in doneMem {
+		t.Assert(f.Join(), "MemoryKeyring concurrent worker failed")
+	}
+
+	// 4-goroutine concurrent test against EncryptedFileKeyring.
+	let dir = UniqueTestDir(t, "race-file")
+	let vaultPath = path.Path.New(dir).Join("race.lkrg").AsString()
+	let fk = match EncryptedFileKeyring.OpenWithParams(vaultPath, "race-master-pw", KeyringLimits.Default(), FastKdf()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("OpenWithParams failed: " + e.ToString())
+			return
+		}
+	}
+	let doneFile: List[Task[Bool]] = []
+	w = 0
+	for w < 4 {
+		let id = w
+		let kr = fk
+		doneFile.Push(spawn {
+			var ok = true
+			let svc = "fsvc-" + id.ToString()
+			var i: I64 = 0
+			for i < 25 {
+				let acc = "u-" + (i % 5).ToString()
+				let sec = "val-" + id.ToString() + "-" + i.ToString()
+				match kr.Set(svc, acc, sec) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match kr.Get(svc, acc) {
+					.Ok(v) => {
+						if v != sec {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match kr.ListAccounts(svc) {
+					.Ok(list) => {
+						if list.Len() == 0 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	for f in doneFile {
+		t.Assert(f.Join(), "EncryptedFileKeyring concurrent worker failed")
+	}
+	w = 0
+	for w < 4 {
+		let accounts = match fk.ListAccounts("fsvc-" + w.ToString()) {
+			.Ok(a) => a
+			.Err(e) => {
+				t.Fail("ListAccounts failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(accounts.Len(), 5)
+		w += 1
+	}
+	fk.Lock()
+	t.Assert(fk.IsLocked())
+}
+
+fun ExerciseBackendViaTrait(t: ^testing.Test, backend: dyn KeyringBackend) {
+	match backend.Set("github", "zoe", "tok-z") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match backend.Set("github", "alice", "tok-a") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match backend.Set("gitlab", "bob", "tok-b") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match backend.Get("github", "alice") {
+		.Ok(v) => t.Equal(v, "tok-a")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match backend.ListAccounts("github") {
+		.Ok(accs) => {
+			t.Equal(accs.Len(), 2)
+			t.Equal(accs[0], "alice")
+			t.Equal(accs[1], "zoe")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match backend.ListAccounts("nonexistent") {
+		.Ok(accs) => t.Equal(accs.Len(), 0)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match backend.Delete("github", "alice") {
+		.Ok(deleted) => t.Assert(deleted)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match backend.Delete("github", "alice") {
+		.Ok(deleted) => t.Assert(!deleted)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match backend.Get("github", "alice") {
+		.Ok(_) => t.Fail("expected NotFound after delete")
+		.Err(e) => ExpectKind(t, e, .NotFound, "Get deleted")
+	}
+}
+
+@Test
+fun TestMemoryKeyringCrudAndDynBackend(t: ^testing.Test) {
+	let mem = MemoryKeyring.New()
+	ExerciseBackendViaTrait(t, mem)
+	// Overwrite existing entry and support empty secret and Unicode names.
+	match mem.Set("服务", "账户", "初始") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match mem.Set("服务", "账户", "") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match mem.Get("服务", "账户") {
+		.Ok(v) => t.Equal(v, "")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestMemoryKeyringLimitsAndValidation(t: ^testing.Test) {
+	let sentinel = "SUPER_SECRET_SENTINEL_VALUE_999"
+	let limits = KeyringLimits{ maxEntries: 2; maxSecretBytes: 5; maxNameBytes: 4 }
+	let mem = match MemoryKeyring.NewWithLimits(limits) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Exact boundary passes.
+	match mem.Set("abcd", "1234", "12345") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match mem.Set("abcd", "5678", "hello") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Updating existing entry at maxEntries succeeds.
+	match mem.Set("abcd", "1234", "world") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Adding entry beyond maxEntries fails.
+	match mem.Set("abcd", "9999", sentinel) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxEntries+1")
+		.Err(e) => {
+			ExpectKind(t, e, .LimitExceeded, "maxEntries")
+			AssertNoLeak(t, e, sentinel, "")
+		}
+	}
+	// Secret boundary +1 fails without leaking.
+	match mem.Set("abcd", "1234", sentinel) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxSecretBytes+1")
+		.Err(e) => {
+			ExpectKind(t, e, .LimitExceeded, "maxSecretBytes")
+			AssertNoLeak(t, e, sentinel, "")
+		}
+	}
+	// Name boundary +1 fails.
+	match mem.Set("abcde", "1", "ok") {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxNameBytes+1")
+		.Err(e) => ExpectKind(t, e, .LimitExceeded, "maxNameBytes")
+	}
+	// Control characters and NUL bytes rejected.
+	let badNames: List[String] = ["", "a\0b", "a\nb", "a\rb", "a\tb", "a\x1Fb", "a\x7Fb"]
+	for bad in badNames {
+		match mem.Set(bad, "ok", "s") {
+			.Ok(_) => t.Fail("expected InvalidInput for bad service")
+			.Err(e) => ExpectKind(t, e, .InvalidInput, "bad service")
+		}
+		match mem.Set("ok", bad, "s") {
+			.Ok(_) => t.Fail("expected InvalidInput for bad account")
+			.Err(e) => ExpectKind(t, e, .InvalidInput, "bad account")
+		}
+	}
+	// Invalid limits rejected.
+	match MemoryKeyring.NewWithLimits(KeyringLimits{ maxEntries: 0; maxSecretBytes: 1; maxNameBytes: 1 }) {
+		.Ok(_) => t.Fail("expected InvalidInput for maxEntries=0")
+		.Err(e) => ExpectKind(t, e, .InvalidInput, "invalid limits")
+	}
+}
