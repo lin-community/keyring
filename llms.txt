@@ -1,0 +1,63 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_FS`]
+File-backed encrypted keyring using Argon2id, AES-256-GCM, and atomic writes.
+- `pub struct EncryptedFileKeyring { /* private fields */ }` — Encrypted local secret vault implementing `KeyringBackend`.
+- `pub fun EncryptedFileKeyring.Open(path: String, masterPassword: String, limits: KeyringLimits) -> Result[EncryptedFileKeyring,KeyringError]` — Opens an existing encrypted vault at `path`, or creates a new one using
+- `pub fun EncryptedFileKeyring.OpenWithParams(path: String, masterPassword: String, limits: KeyringLimits, kdfParams: VaultKdfParams) -> Result[EncryptedFileKeyring,KeyringError]` — Opens an existing encrypted vault at `path`, or creates a new one with
+- `pub fun EncryptedFileKeyring.Lock(self)` — Locks the vault and wipes the in-memory derived key with `grove.crypto.ZeroizeBytes`.
+- `pub fun EncryptedFileKeyring.IsLocked(self) -> Bool` — Returns `true` if this vault handle has been locked.
+- `pub fun EncryptedFileKeyring.Get(self, service: String, account: String) -> Result[String,KeyringError]`
+- `pub fun EncryptedFileKeyring.Set(self, service: String, account: String, secret: String) -> Result[Unit,KeyringError]`
+- `pub fun EncryptedFileKeyring.Delete(self, service: String, account: String) -> Result[Bool,KeyringError]`
+- `pub fun EncryptedFileKeyring.ListAccounts(self, service: String) -> Result[List[String],KeyringError]`
+- `pub enum KeyringErrorKind { NotFound InvalidInput AuthFailed Corrupted Locked LimitExceeded Io }` — Error categories returned by keyring backends and vault codecs.
+- `pub fun KeyringErrorKind.Name(self) -> String` — Returns a stable string label for the error kind.
+- `pub struct KeyringError { pub kind: KeyringErrorKind pub message: String }` — Structured error returned by all keyring operations.
+- `pub fun KeyringError.New(kind: KeyringErrorKind, message: String) -> KeyringError` — Constructs a new `KeyringError`.
+- `pub fun KeyringError.ToString(self) -> String`
+- `pub struct KeyringLimits { pub maxEntries: I64 pub maxSecretBytes: I64 pub maxNameBytes: I64 }` — Pre-allocation and policy budgets enforced by keyring backends and codecs.
+- `pub fun KeyringLimits.Default() -> KeyringLimits` — Returns the default keyring budgets.
+- `pub fun KeyringLimits.Validate(self) -> Result[Unit,KeyringError]` — Validates that all budget values are within safe bounds.
+- `pub struct VaultKdfParams { pub memoryKiB: U32 pub iterations: U32 pub parallelism: U32 }` — Argon2id key-derivation parameters stored in the encrypted vault header.
+- `pub const MAX_VAULT_MEMORY_KIB: U32` — Minimum allowed Argon2id parameters bound by RFC 9106 and vault DoS limits.
+- `pub const MAX_VAULT_ITERATIONS: U32` — Minimum allowed Argon2id parameters bound by RFC 9106 and vault DoS limits.
+- `pub const MAX_VAULT_PARALLELISM: U32` — Minimum allowed Argon2id parameters bound by RFC 9106 and vault DoS limits.
+- `pub fun VaultKdfParams.Default() -> VaultKdfParams` — Returns OWASP-recommended Argon2id defaults (`m=19456` KiB, `t=2`, `p=1`).
+- `pub fun VaultKdfParams.Validate(self) -> Result[Unit,KeyringError]` — Validates Argon2id parameters against RFC 9106 and anti-DoS ceilings.
+- `pub trait KeyringBackend { fun Get(self, service: String, account: String) -> Result[String,KeyringError] fun Set(self, service: String, account: String, secret: String) -> Result[Unit,KeyringError] fun Delete(self, service: String, account: String) -> Result[Bool,KeyringError] fun ListAccounts(self, service: String) -> Result[List[String],KeyringError] }` — Uniform trait for secret storage backends.
+- `pub fun IsValidUtf8(data: Slice[U8]) -> Bool` — Checks whether a byte slice is valid UTF-8 (RFC 3629 strict).
+- `pub fun HasControlByte(s: String) -> Bool` — Returns `true` if `s` contains NUL or any ASCII control byte (`0x00..0x1F`, `0x7F`).
+- `pub fun ValidateName(name: String, label: String, maxBytes: I64) -> Result[Unit,KeyringError]` — Validates a keyring `service` or `account` identifier.
+- `pub fun ValidateSecret(secret: String, maxBytes: I64) -> Result[Unit,KeyringError]` — Validates a secret value against `maxSecretBytes`.
+- `pub struct MemoryKeyring { /* private fields */ }` — In-memory `KeyringBackend` suitable for tests, ephemeral sessions, and caching.
+- `pub fun MemoryKeyring.New() -> MemoryKeyring` — Creates a new empty `MemoryKeyring` with `KeyringLimits.Default()`.
+- `pub fun MemoryKeyring.NewWithLimits(limits: KeyringLimits) -> Result[MemoryKeyring,KeyringError]` — Creates a new empty `MemoryKeyring` enforcing custom `limits`.
+- `pub fun MemoryKeyring.Get(self, service: String, account: String) -> Result[String,KeyringError]`
+- `pub fun MemoryKeyring.Set(self, service: String, account: String, secret: String) -> Result[Unit,KeyringError]`
+- `pub fun MemoryKeyring.Delete(self, service: String, account: String) -> Result[Bool,KeyringError]`
+- `pub fun MemoryKeyring.ListAccounts(self, service: String) -> Result[List[String],KeyringError]`
+- `pub const VAULT_SALT_LEN: I64`
+- `pub const VAULT_NONCE_LEN: I64`
+- `pub const VAULT_KEY_LEN: I64`
+- `pub const VAULT_HEADER_LEN: I64`
+- `pub fun MaxVaultFileBytes(limits: KeyringLimits) -> I64` — Computes a safe upper bound on encrypted vault file size for `limits`.
+- `pub fun EncodeVaultHeader(kdf: VaultKdfParams, salt: Slice[U8]) -> Result[List[U8],KeyringError]` — Encodes a 40-byte `"LKRG"` version-1 vault header.
+- `pub fun DeriveVaultKey(masterPassword: String, salt: Slice[U8], kdf: VaultKdfParams) -> Result[List[U8],KeyringError]` — Derives a 32-byte AES-256 vault key from `masterPassword` and `salt` via Argon2id.
+- `pub fun EncodeEntriesPayload(entries: Map[String,String], limits: KeyringLimits) -> Result[List[U8],KeyringError]` — Serializes keyring entries into canonical sorted little-endian binary format.
+- `pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Result[Map[String,String],KeyringError]` — Parses and strictly validates decrypted vault payload bytes into an entries map.
+- `pub fun SealVaultEnvelope(header: List[U8], key: List[U8], nonce: Slice[U8], entries: Map[String,String], limits: KeyringLimits) -> Result[List[U8],KeyringError]` — Seals `entries` into a complete `"LKRG"` binary envelope using AES-256-GCM.
+
