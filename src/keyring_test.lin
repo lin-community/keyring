@@ -367,3 +367,55 @@ fun TestMemoryKeyringLimitsAndValidation(t: ^testing.Test) {
 		.Err(e) => ExpectKind(t, e, .InvalidInput, "invalid limits")
 	}
 }
+
+@Test
+fun TestUtf8SimdAndCodecBoundaryLengths(t: ^testing.Test) {
+	// Exercise 0/1/7/8/15/16/17/31/32/33B ASCII and non-ASCII UTF-8 boundaries.
+	let lengths: List[I64] = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33]
+	for n in lengths {
+		let buf = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			buf.Push((b'a' as I64 + i % 26) as U8)
+			i += 1
+		}
+		t.Assert(IsValidUtf8(buf.AsSlice()), "valid ASCII length " + n.ToString())
+		if n > 0 {
+			// Inject lone continuation byte at last position to test tail & SIMD break.
+			buf[n - 1] = 0x80u8
+			t.Assert(!IsValidUtf8(buf.AsSlice()), "invalid UTF-8 tail at length " + n.ToString())
+		}
+	}
+	// Multi-byte UTF-8 crossing the 16-byte SIMD chunk boundary (15 ASCII + 3-byte char).
+	let cross: List[U8] = []
+	var k: I64 = 0
+	for k < 15 {
+		cross.Push(b'x')
+		k += 1
+	}
+	cross.Push(0xE4u8)
+	cross.Push(0xB8u8)
+	cross.Push(0xADu8)
+	t.Assert(IsValidUtf8(cross.AsSlice()), "valid UTF-8 crossing 16B boundary")
+	// Truncate final byte of multi-byte char crossing 16B boundary.
+	t.Assert(!IsValidUtf8(cross.AsSlice()[0..17]), "truncated UTF-8 crossing 16B boundary")
+	// Overlong 2-byte and UTF-16 surrogate rejected.
+	let overlong: Slice[U8] = [0xC0u8, 0xAFu8]
+	t.Assert(!IsValidUtf8(overlong), "overlong UTF-8 rejected")
+	let surrogate: Slice[U8] = [0xEDu8, 0xA0u8, 0x80u8]
+	t.Assert(!IsValidUtf8(surrogate), "UTF-16 surrogate rejected")
+	// Truncated payload boundaries (0..3 bytes and mid-entry truncations).
+	let truncLens: List[I64] = [0, 1, 3]
+	for tl in truncLens {
+		let b = List[U8].WithCapacity(tl)
+		var j: I64 = 0
+		for j < tl {
+			b.Push(0u8)
+			j += 1
+		}
+		match DecodeEntriesPayload(b.AsSlice(), KeyringLimits.Default()) {
+			.Ok(_) => t.Fail("expected Corrupted for truncated payload len " + tl.ToString())
+			.Err(e) => ExpectKind(t, e, .Corrupted, "truncated payload")
+		}
+	}
+}

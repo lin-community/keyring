@@ -24,6 +24,7 @@
 //! `KeyringErrorKind.AuthFailed`.
 
 import argon2
+import core.mem
 import grove.crypto as gcrypto
 import std.crypto
 import std.hash
@@ -53,19 +54,33 @@ struct OpenedVault {
 	entries: Map[String, String]
 }
 
+@Inline
 fun PushU32LE(out: List[U8], val: U32) {
-	out.Push((val & 0xFFu32) as U8)
-	out.Push(((val >> 8u32) & 0xFFu32) as U8)
-	out.Push(((val >> 16u32) & 0xFFu32) as U8)
-	out.Push(((val >> 24u32) & 0xFFu32) as U8)
+	let old = out.Len()
+	out.Reserve(4)
+	// SAFETY: Reserve(4) guarantees capacity >= old + 4; all 4 bytes are overwritten immediately.
+	unsafe {
+		out.SetLen(old + 4)
+	}
+	let s = out.AsSlice()
+	fixed (s) {
+		unsafe {
+			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, val)
+		}
+	}
 }
 
+@Inline
 fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
-	let b0 = data[off] as U32
-	let b1 = data[off + 1] as U32
-	let b2 = data[off + 2] as U32
-	let b3 = data[off + 3] as U32
-	b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+	if off < 0 || data.Len() - off < 4 {
+		panic "keyring: ReadU32LE out of bounds"
+	}
+	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `off`.
+	fixed (data) {
+		unsafe {
+			mem.ReadUnaligned[U32]((data.AsPtr() + off) as *U32)
+		}
+	}
 }
 
 /// Computes a safe upper bound on encrypted vault file size for `limits`.
@@ -97,11 +112,7 @@ pub fun EncodeVaultHeader(kdf: VaultKdfParams, salt: Slice[U8]) -> List[U8] ! Ke
 		return .Err(KeyringError.New(.InvalidInput, "vault salt must be 16 bytes"))
 	}
 	let out: List[U8] = List[U8].WithCapacity(VAULT_HEADER_LEN)
-	var i: I64 = 0
-	for i < 4 {
-		out.Push(VAULT_MAGIC[i])
-		i += 1
-	}
+	out.AppendSlice(VAULT_MAGIC)
 	out.Push(VAULT_VERSION)
 	out.Push(VAULT_KDF_ARGON2ID)
 	out.Push(0u8)
@@ -110,11 +121,7 @@ pub fun EncodeVaultHeader(kdf: VaultKdfParams, salt: Slice[U8]) -> List[U8] ! Ke
 	PushU32LE(out, kdf.iterations)
 	PushU32LE(out, kdf.parallelism)
 	PushU32LE(out, VAULT_SALT_LEN as U32)
-	i = 0
-	for i < VAULT_SALT_LEN {
-		out.Push(salt[i])
-		i += 1
-	}
+	out.AppendSlice(salt)
 	.Ok(out)
 }
 
@@ -193,8 +200,18 @@ pub fun EncodeEntriesPayload(entries: Map[String, String], limits: KeyringLimits
 		return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
 	}
 	let keys = entries.Keys()
-	SortStringsInPlace(keys)
-	var out: List[U8] = List[U8].WithCapacity(4 + count * 32)
+	keys.Sort()
+	var estCap: I64 = 4 + count * 12
+	var ci: I64 = 0
+	for ci < keys.Len() {
+		let k = keys[ci]
+		estCap += k.Len()
+		if let .Some(sec) = entries.Get(k) {
+			estCap += sec.Len()
+		}
+		ci += 1
+	}
+	var out: List[U8] = List[U8].WithCapacity(estCap)
 	PushU32LE(out, count as U32)
 	var i: I64 = 0
 	for i < keys.Len() {
@@ -240,22 +257,16 @@ pub fun EncodeEntriesPayload(entries: Map[String, String], limits: KeyringLimits
 		let accBytes = account.Bytes()
 		let secBytes = secret.Bytes()
 		PushU32LE(out, svcBytes.Len() as U32)
-		var j: I64 = 0
-		for j < svcBytes.Len() {
-			out.Push(svcBytes[j])
-			j += 1
+		if svcBytes.Len() > 0 {
+			out.AppendSlice(svcBytes)
 		}
 		PushU32LE(out, accBytes.Len() as U32)
-		j = 0
-		for j < accBytes.Len() {
-			out.Push(accBytes[j])
-			j += 1
+		if accBytes.Len() > 0 {
+			out.AppendSlice(accBytes)
 		}
 		PushU32LE(out, secBytes.Len() as U32)
-		j = 0
-		for j < secBytes.Len() {
-			out.Push(secBytes[j])
-			j += 1
+		if secBytes.Len() > 0 {
+			out.AppendSlice(secBytes)
 		}
 		i += 1
 	}
@@ -277,7 +288,7 @@ pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Map
 	var off: I64 = 4
 	var i: I64 = 0
 	for i < count {
-		if off + 4 > n {
+		if n - off < 4 {
 			return .Err(KeyringError.New(.Corrupted, "vault payload truncated at service length"))
 		}
 		let svcLen = ReadU32LE(plaintext, off) as I64
@@ -289,13 +300,12 @@ pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Map
 		if !IsValidUtf8(svcSlice) {
 			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 service name in vault payload"))
 		}
-		let service = String.FromBytes(svcSlice)
-		if HasControlByte(service) {
+		if HasControlByteSlice(svcSlice) {
 			return .Err(KeyringError.New(.Corrupted, "service name contains forbidden control byte"))
 		}
 		off += svcLen
 
-		if off + 4 > n {
+		if n - off < 4 {
 			return .Err(KeyringError.New(.Corrupted, "vault payload truncated at account length"))
 		}
 		let accLen = ReadU32LE(plaintext, off) as I64
@@ -307,13 +317,12 @@ pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Map
 		if !IsValidUtf8(accSlice) {
 			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 account name in vault payload"))
 		}
-		let account = String.FromBytes(accSlice)
-		if HasControlByte(account) {
+		if HasControlByteSlice(accSlice) {
 			return .Err(KeyringError.New(.Corrupted, "account name contains forbidden control byte"))
 		}
 		off += accLen
 
-		if off + 4 > n {
+		if n - off < 4 {
 			return .Err(KeyringError.New(.Corrupted, "vault payload truncated at secret length"))
 		}
 		let secLen = ReadU32LE(plaintext, off) as I64
@@ -328,7 +337,7 @@ pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Map
 		let secret = String.FromBytes(secSlice)
 		off += secLen
 
-		let composite = ComposeEntryKey(service, account)
+		let composite = ComposeEntryKeyBytes(svcSlice, accSlice)
 		match entries.Get(composite) {
 			.Some(_) => return .Err(KeyringError.New(.Corrupted, "duplicate entry in vault payload"))
 			.None => {}
@@ -369,19 +378,12 @@ pub fun SealVaultEnvelope(
 		return .Err(KeyringError.New(.LimitExceeded, "vault payload exceeds envelope size limit"))
 	}
 
-	// Build 56-byte AAD: header(40) || nonce(12) || ctWithTagLen(4).
-	let aad: List[U8] = List[U8].WithCapacity(VAULT_AAD_LEN)
-	var i: I64 = 0
-	for i < VAULT_HEADER_LEN {
-		aad.Push(header[i])
-		i += 1
-	}
-	i = 0
-	for i < VAULT_NONCE_LEN {
-		aad.Push(nonce[i])
-		i += 1
-	}
-	PushU32LE(aad, ctWithTagLen as U32)
+	// Build final envelope directly in one buffer: AAD (56B) || ctWithTag || SHA-256 trailer (32B).
+	let totalLen = VAULT_AAD_LEN + ctWithTagLen + VAULT_TRAILER_LEN
+	let out: List[U8] = List[U8].WithCapacity(totalLen)
+	out.AppendSlice(header.AsSlice())
+	out.AppendSlice(nonce)
+	PushU32LE(out, ctWithTagLen as U32)
 
 	var cipher = match crypto.AesGcm.New256(key.AsSlice()) {
 		.Ok(c) => c
@@ -393,35 +395,20 @@ pub fun SealVaultEnvelope(
 	defer {
 		cipher.Zeroize()
 	}
-	let sealedRes = cipher.Seal(nonce, plaintext.AsSlice(), aad.AsSlice())
+	let aadSlice = out.AsSlice()[0..VAULT_AAD_LEN]
+	let sealRes = cipher.SealInto(out, nonce, plaintext.AsSlice(), aadSlice)
 	gcrypto.ZeroizeBytes(var plaintext)
 
-	let ctWithTag = match sealedRes {
-		.Ok(ct) => ct
+	match sealRes {
+		.Ok(_) => {}
 		.Err(_) => return .Err(KeyringError.New(.Io, "vault encryption failed"))
 	}
-	if ctWithTag.Len() != ctWithTagLen {
+	if out.Len() != VAULT_AAD_LEN + ctWithTagLen {
 		return .Err(KeyringError.New(.Io, "vault encryption produced unexpected length"))
 	}
 
-	let totalLen = VAULT_AAD_LEN + ctWithTagLen + VAULT_TRAILER_LEN
-	let out: List[U8] = List[U8].WithCapacity(totalLen)
-	i = 0
-	for i < VAULT_AAD_LEN {
-		out.Push(aad[i])
-		i += 1
-	}
-	i = 0
-	for i < ctWithTag.Len() {
-		out.Push(ctWithTag[i])
-		i += 1
-	}
 	let digest = hash.Sha256(out.AsSlice())
-	i = 0
-	for i < VAULT_TRAILER_LEN {
-		out.Push(digest[i])
-		i += 1
-	}
+	out.AppendSlice(digest.AsSlice())
 	.Ok(out)
 }
 
