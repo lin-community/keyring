@@ -138,30 +138,50 @@ pub fun IsValidUtf8(data: Slice[U8]) -> Bool {
 			continue
 		}
 		if b0 >= 0xC2 && b0 <= 0xDF {
-			if i + 1 >= n { return false }
+			if i + 1 >= n {
+				return false
+			}
 			let b1 = data[i + 1] as I64
-			if b1 & 0xC0 != 0x80 { return false }
+			if (b1 & 0xC0) != 0x80 {
+				return false
+			}
 			i += 2
 			continue
 		}
 		if b0 >= 0xE0 && b0 <= 0xEF {
-			if i + 2 >= n { return false }
+			if i + 2 >= n {
+				return false
+			}
 			let b1 = data[i + 1] as I64
 			let b2 = data[i + 2] as I64
-			if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 { return false }
-			if b0 == 0xE0 && b1 < 0xA0 { return false }
-			if b0 == 0xED && b1 >= 0xA0 { return false }
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+				return false
+			}
+			if b0 == 0xE0 && b1 < 0xA0 {
+				return false
+			}
+			if b0 == 0xED && b1 >= 0xA0 {
+				return false
+			}
 			i += 3
 			continue
 		}
 		if b0 >= 0xF0 && b0 <= 0xF4 {
-			if i + 3 >= n { return false }
+			if i + 3 >= n {
+				return false
+			}
 			let b1 = data[i + 1] as I64
 			let b2 = data[i + 2] as I64
 			let b3 = data[i + 3] as I64
-			if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 { return false }
-			if b0 == 0xF0 && b1 < 0x90 { return false }
-			if b0 == 0xF4 && b1 >= 0x90 { return false }
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+				return false
+			}
+			if b0 == 0xF0 && b1 < 0x90 {
+				return false
+			}
+			if b0 == 0xF4 && b1 >= 0x90 {
+				return false
+			}
 			i += 4
 			continue
 		}
@@ -176,7 +196,9 @@ pub fun HasControlByte(s: String) -> Bool {
 	var i: I64 = 0
 	for i < bs.Len() {
 		let b = bs[i]
-		if b < 0x20u8 || b == 0x7fu8 { return true }
+		if b < 0x20u8 || b == 0x7fu8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -235,7 +257,9 @@ fun SplitEntryKey(key: String) -> ?EntryKeyPair {
 /// Returns a lexicographically sorted copy of `items` (in-place insertion/merge sort).
 fun SortStringsInPlace(items: List[String]) {
 	let n = items.Len()
-	if n <= 1 { return }
+	if n <= 1 {
+		return
+	}
 	var i: I64 = 1
 	for i < n {
 		let cur = items[i]

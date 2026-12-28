@@ -158,7 +158,24 @@ fun TestEncryptedFileKeyringTamperReturnsCorrupted(t: ^testing.Test) {
 	let badPath = path.Path.New(dir).Join("bad.lkrg").AsString()
 
 	// Single-byte flips across magic, version, kdfId, reserved, params, salt, nonce, ctLen, ciphertext, tag, trailer.
-	let flipOffsets: List[I64] = [0, 4, 5, 6, 8, 12, 16, 20, 24, 39, 40, 51, 52, 56, orig.Len() - VAULT_TRAILER_LEN - 1, orig.Len() - 1]
+	let flipOffsets: List[I64] = [
+		0,
+		4,
+		5,
+		6,
+		8,
+		12,
+		16,
+		20,
+		24,
+		39,
+		40,
+		51,
+		52,
+		56,
+		orig.Len() - VAULT_TRAILER_LEN - 1,
+		orig.Len() - 1,
+	]
 	for off in flipOffsets {
 		let copy = SliceToByteList(orig.AsSlice())
 		copy.Set(off, copy[off] ^ 0x01u8)
@@ -462,7 +479,11 @@ fun TestVaultStress200EntriesRoundTrip(t: ^testing.Test) {
 	for i < 200 {
 		let svc = "service-" + (i % 10).ToString()
 		let acc = "account-" + i.ToString()
-		let sec = if i == 0 { "" } else { "密钥-token-" + i.ToString() + "-payload-data" }
+		let sec = if i == 0 {
+			""
+		} else {
+			"密钥-token-" + i.ToString() + "-payload-data"
+		}
 		entries.Set(ComposeEntryKey(svc, acc), sec)
 		i += 1
 	}
@@ -485,7 +506,11 @@ fun TestVaultStress200EntriesRoundTrip(t: ^testing.Test) {
 	for i < 200 {
 		let svc = "service-" + (i % 10).ToString()
 		let acc = "account-" + i.ToString()
-		let want = if i == 0 { "" } else { "密钥-token-" + i.ToString() + "-payload-data" }
+		let want = if i == 0 {
+			""
+		} else {
+			"密钥-token-" + i.ToString() + "-payload-data"
+		}
 		match opened.entries.Get(ComposeEntryKey(svc, acc)) {
 			.Some(got) => t.Equal(got, want)
 			.None => t.Fail("missing entry " + i.ToString())

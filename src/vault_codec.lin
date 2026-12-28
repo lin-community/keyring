@@ -24,8 +24,8 @@
 //! `KeyringErrorKind.AuthFailed`.
 
 import argon2
-import crypto
 import grove.crypto as gcrypto
+import std.crypto
 import std.hash
 
 const VAULT_MAGIC: Slice[U8] = b"LKRG"
@@ -55,9 +55,9 @@ struct OpenedVault {
 
 fun PushU32LE(out: List[U8], val: U32) {
 	out.Push((val & 0xFFu32) as U8)
-	out.Push((val >> 8u32 & 0xFFu32) as U8)
-	out.Push((val >> 16u32 & 0xFFu32) as U8)
-	out.Push((val >> 24u32 & 0xFFu32) as U8)
+	out.Push(((val >> 8u32) & 0xFFu32) as U8)
+	out.Push(((val >> 16u32) & 0xFFu32) as U8)
+	out.Push(((val >> 24u32) & 0xFFu32) as U8)
 }
 
 fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
@@ -65,7 +65,7 @@ fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
 	let b1 = data[off + 1] as U32
 	let b2 = data[off + 2] as U32
 	let b3 = data[off + 3] as U32
-	b0 | b1 << 8u32 | b2 << 16u32 | b3 << 24u32
+	b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
 }
 
 /// Computes a safe upper bound on encrypted vault file size for `limits`.
@@ -79,9 +79,13 @@ pub fun MaxVaultFileBytes(limits: KeyringLimits) -> I64 {
 	let maxSecret = limits.maxSecretBytes
 	// Guard against overflow using 64-bit checks.
 	let cap: I64 = 268435456
-	if maxName > cap || maxSecret > cap { return cap }
+	if maxName > cap || maxSecret > cap {
+		return cap
+	}
 	let perEntry = entryOverhead + maxName + maxName + maxSecret
-	if perEntry <= 0 || limits.maxEntries > (cap - 256) / perEntry { return cap }
+	if perEntry <= 0 || limits.maxEntries > (cap - 256) / perEntry {
+		return cap
+	}
 	// Outer framing: header(40) + nonce(12) + ctLen(4) + entryCount(4) + tag(16) + trailer(32) = 108.
 	108 + limits.maxEntries * perEntry
 }
@@ -342,7 +346,13 @@ pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Map
 ///
 /// Binds `header || nonce || ctWithTagLen` (56 bytes) as AAD and appends a
 /// 32-byte SHA-256 envelope integrity trailer.
-pub fun SealVaultEnvelope(header: List[U8], key: List[U8], nonce: Slice[U8], entries: Map[String, String], limits: KeyringLimits) -> List[U8] ! KeyringError {
+pub fun SealVaultEnvelope(
+	header: List[U8],
+	key: List[U8],
+	nonce: Slice[U8],
+	entries: Map[String, String],
+	limits: KeyringLimits,
+) -> List[U8] ! KeyringError {
 	if header.Len() != VAULT_HEADER_LEN {
 		return .Err(KeyringError.New(.InvalidInput, "vault header must be 40 bytes"))
 	}
@@ -373,8 +383,17 @@ pub fun SealVaultEnvelope(header: List[U8], key: List[U8], nonce: Slice[U8], ent
 	}
 	PushU32LE(aad, ctWithTagLen as U32)
 
-	let nonceList = SliceToByteList(nonce)
-	let sealedRes = crypto.AesGcmSeal(key, nonceList, plaintext, aad)
+	var cipher = match crypto.AesGcm.New256(key.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => {
+			gcrypto.ZeroizeBytes(var plaintext)
+			return .Err(KeyringError.New(.Io, "vault encryption failed"))
+		}
+	}
+	defer {
+		cipher.Zeroize()
+	}
+	let sealedRes = cipher.Seal(nonce, plaintext.AsSlice(), aad.AsSlice())
 	gcrypto.ZeroizeBytes(var plaintext)
 
 	let ctWithTag = match sealedRes {
@@ -433,11 +452,21 @@ fun OpenVaultEnvelope(raw: Slice[U8], masterPassword: String, limits: KeyringLim
 	}
 
 	var key = try DeriveVaultKey(masterPassword, hdr.salt.AsSlice(), hdr.kdf)
-	let aad = SliceToByteList(raw[0..VAULT_AAD_LEN])
-	let nonce = SliceToByteList(raw[VAULT_HEADER_LEN..VAULT_HEADER_LEN + VAULT_NONCE_LEN])
-	let ctWithTag = SliceToByteList(raw[VAULT_AAD_LEN..bodyEnd])
+	let aad = raw[0..VAULT_AAD_LEN]
+	let nonce = raw[VAULT_HEADER_LEN..VAULT_HEADER_LEN + VAULT_NONCE_LEN]
+	let ctWithTag = raw[VAULT_AAD_LEN..bodyEnd]
 
-	var plaintext = match crypto.AesGcmOpen(key, nonce, ctWithTag, aad) {
+	var cipher = match crypto.AesGcm.New256(key.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => {
+			gcrypto.ZeroizeBytes(var key)
+			return .Err(KeyringError.New(.AuthFailed, "vault authentication failed"))
+		}
+	}
+	defer {
+		cipher.Zeroize()
+	}
+	var plaintext = match cipher.Open(nonce, ctWithTag, aad) {
 		.Ok(pt) => pt
 		.Err(_) => {
 			gcrypto.ZeroizeBytes(var key)

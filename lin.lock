@@ -29,15 +29,6 @@ version = "0.1.1"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
-name = "crypto"
-git = "https://github.com/lin-community/crypto.git"
-requested = "version:>=0.3.0"
-rev = "3aaae11504e811506b6e16b33d587a4a787a120d"
-pkg = "lin-community/crypto"
-version = "0.3.0"
-registry = "https://linlang-dev.github.io/packages"
-
-[[package]]
 name = "decimal"
 git = "https://github.com/lin-community/decimal.git"
 requested = "version:>=0.2.0"
@@ -54,6 +45,7 @@ rev = "f9b4ffbc0c5d2d8dcddb00e4f8eda415030bfb14"
 pkg = "lin-community/grove"
 version = "0.6.0"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["bytes", "cron", "decimal", "gzip", "json_schema", "kv", "progress", "regex", "router", "table", "tar", "toml", "tzdb", "url", "ws", "yaml"]
 
 [[package]]
 name = "gzip"
@@ -63,15 +55,7 @@ rev = "6de29c4e14087dd100a5890bad74c37620bd4688"
 pkg = "lin-community/gzip"
 version = "0.3.0"
 registry = "https://linlang-dev.github.io/packages"
-
-[[package]]
-name = "hmac"
-git = "https://github.com/lin-community/hmac.git"
-requested = "version:>=0.2.0"
-rev = "5241bb0c56fb91bc66fc7d2d444190ab7da24fdc"
-pkg = "lin-community/hmac"
-version = "0.2.0"
-registry = "https://linlang-dev.github.io/packages"
+deps = ["bytes"]
 
 [[package]]
 name = "json_schema"
@@ -81,6 +65,7 @@ rev = "48212a9b6adfe79249c2bc8ae4b762ad33e1927e"
 pkg = "lin-community/json-schema"
 version = "0.1.2"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["regex"]
 
 [[package]]
 name = "kv"
@@ -135,6 +120,7 @@ rev = "095577b17394c616452491781780721e31507fa5"
 pkg = "lin-community/tar"
 version = "0.2.0"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["bytes"]
 
 [[package]]
 name = "toml"

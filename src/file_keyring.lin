@@ -58,7 +58,9 @@ fun ReadBoundedVaultFile(path: String, maxBytes: I64) -> List[U8] ! KeyringError
 		chunk.Clear()
 		match file.Read(chunk, 16384) {
 			.Ok(n) => {
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 				if out.Len() + n > maxBytes {
 					readErr = .Some(KeyringError.New(.LimitExceeded, "vault file exceeds maximum allowed size"))
 					break
@@ -70,7 +72,9 @@ fun ReadBoundedVaultFile(path: String, maxBytes: I64) -> List[U8] ! KeyringError
 				}
 			}
 			.Err(e) => {
-				if e.kind == .Interrupted { continue }
+				if e.kind == .Interrupted {
+					continue
+				}
 				readErr = .Some(KeyringError.New(.Io, "failed to read vault file: " + e.ToString()))
 				break
 			}
@@ -84,7 +88,7 @@ fun ReadBoundedVaultFile(path: String, maxBytes: I64) -> List[U8] ! KeyringError
 }
 
 fun GenerateVaultNonce() -> List[U8] ! KeyringError {
-	match rand.RandomBytes(VAULT_NONCE_LEN) {
+	match rand.Bytes(VAULT_NONCE_LEN) {
 		.Ok(bs) => {
 			if bs.Len() != VAULT_NONCE_LEN {
 				return .Err(KeyringError.New(.Io, "OS CSPRNG returned unexpected nonce length"))
@@ -95,7 +99,13 @@ fun GenerateVaultNonce() -> List[U8] ! KeyringError {
 	}
 }
 
-fun PersistEntriesAtomic(path: String, header: List[U8], key: List[U8], entries: Map[String, String], limits: KeyringLimits) -> Unit ! KeyringError {
+fun PersistEntriesAtomic(
+	path: String,
+	header: List[U8],
+	key: List[U8],
+	entries: Map[String, String],
+	limits: KeyringLimits,
+) -> Unit ! KeyringError {
 	let nonce = try GenerateVaultNonce()
 	let envelope = try SealVaultEnvelope(header, key, nonce.AsSlice(), entries, limits)
 	match gfs.WriteAtomic(path, envelope.AsSlice()) {
@@ -128,7 +138,12 @@ def EncryptedFileKeyring {
 
 	/// Opens an existing encrypted vault at `path`, or creates a new one with
 	/// explicit Argon2id `kdfParams` (existing vaults always honor their header params).
-	pub fun OpenWithParams(path: String, masterPassword: String, limits: KeyringLimits, kdfParams: VaultKdfParams) -> EncryptedFileKeyring ! KeyringError {
+	pub fun OpenWithParams(
+		path: String,
+		masterPassword: String,
+		limits: KeyringLimits,
+		kdfParams: VaultKdfParams,
+	) -> EncryptedFileKeyring ! KeyringError {
 		try ValidateVaultPath(path)
 		if masterPassword.Len() == 0 {
 			return .Err(KeyringError.New(.InvalidInput, "master password must not be empty"))

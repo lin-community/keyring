@@ -1,7 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
-import crypto
-import grove.crypto as gcrypto
+import std.crypto
 import std.fs
 import std.hash
 import std.path
@@ -67,10 +66,18 @@ fun SealCustomPlaintextEnvelope(header: List[U8], key: List[U8], nonce: Slice[U8
 		i += 1
 	}
 	PushU32LE(aad, ctLen as U32)
-	let nonceList = SliceToByteList(nonce)
 	let emptyCt: List[U8] = []
-	let ct = match crypto.AesGcmSeal(key, nonceList, plaintext, aad) {
-		.Ok(c) => c
+	let ct = match crypto.AesGcm.New256(key.AsSlice()) {
+		.Ok(cipher) => {
+			var c = cipher
+			defer {
+				c.Zeroize()
+			}
+			match c.Seal(nonce, plaintext.AsSlice(), aad.AsSlice()) {
+				.Ok(sealed) => sealed
+				.Err(_) => emptyCt
+			}
+		}
 		.Err(_) => emptyCt
 	}
 	let out: List[U8] = List[U8].WithCapacity(VAULT_AAD_LEN + ct.Len() + VAULT_TRAILER_LEN)
