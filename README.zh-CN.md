@@ -1,10 +1,26 @@
 # keyring
 
-纯 Lin 实现的本地加密凭据保险库与统一 Keyring 抽象，基于 Argon2id（`argon2`）、AES-256-GCM（`crypto`）、原子落盘（`grove.fs.WriteAtomic`）与内存密钥清零（`grove.crypto.ZeroizeBytes`）。
+[English](README.md) | 简体中文
+
+纯 Lin 实现的本地加密凭据保险库与统一 Keyring 抽象，基于 Argon2id（`lin-community/argon2`）、AES-256-GCM（`std.crypto`）、原子落盘（`grove.fs.WriteAtomic`）与内存密钥清零（`grove.crypto.ZeroizeBytes`）。
 
 - **100% 纯 Lin**：零 `std.ffi`、零 `@Extern`、零 `@Link`、零 `unsafe`、零外部进程调用。
 - **跨平台一致**：Linux、macOS 与 Windows 行为完全一致；纯 Sans-IO 编解码核与 `MemoryKeyring` 与文件系统 IO 解耦。
 - **动态分发友好**：`KeyringBackend` 全部方法接收者均为 `self`，支持 `dyn KeyringBackend`。
+
+## 近期变更（`0.1.3`）
+
+- 将 AES-256-GCM 加解密迁移至 `std.crypto`，移除外部 `lin-community/crypto` 依赖并升级至 Lin `>=0.22.0`。
+- 新增 SIMD UTF-8 校验、单缓冲 `SealInto` 与零分配复合条目解码。
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/keyring" = "0.1.3"
+```
+
+要求 Lin `>=0.22.0`。依赖：`lin-community/argon2 >=0.1.1`、`lin-community/grove >=0.7.0`（`features = ["crypto"]`）。
 
 ## 快速上手
 
@@ -44,7 +60,7 @@ pub fun DemoMemory() -> List[String] ! keyring.KeyringError {
 - **统一接口**：`KeyringBackend`（`Get`、`Set`、`Delete`、`ListAccounts`，全部使用 `self` 接收者）。
 - **内置实现**：
   - `MemoryKeyring.New()` / `MemoryKeyring.NewWithLimits(limits)`（堆箱状态 + 同级 `Channel[Bool](1)` 互斥锁）。
-  - `EncryptedFileKeyring.Open(path, masterPassword, limits)` / `OpenWithParams(path, masterPassword, limits, kdfParams)` / `Lock(self)` / `IsLocked(self)`。
+  - `EncryptedFileKeyring.Open(path, masterPassword, limits)` / `OpenWithParams(path, masterPassword, limits, kdfParams)` / `Lock(self)` / `IsLocked(self)`.
 - **纯 Sans-IO 编解码辅助函数**：`EncodeVaultHeader`、`DeriveVaultKey`、`EncodeEntriesPayload`、`DecodeEntriesPayload`、`SealVaultEnvelope`、`MaxVaultFileBytes`。
 
 ## 二进制信封与安全模型
@@ -78,14 +94,14 @@ pub fun DemoMemory() -> List[String] ! keyring.KeyringError {
 ## 已知限制
 
 - **本地加密库而非系统钥匙串绑定**：为保持 100% 纯 Lin 零 FFI，本包不调用 macOS Keychain、Windows Credential Manager 或 Linux Secret Service。
-- **Linux `File.Sync()` 语义限制**：`grove.fs.WriteAtomic` 会在 `Close()` 与 `Rename()` 前显式调用 `Sync()`，但在 [Lin 0.20.2](https://github.com/linlang-dev/lin) 的 Linux 平台上，`File.Sync()` 当前仅调用 `fflush` 而非 `fsync`。
+- **Linux `File.Sync()` 历史说明**：`grove.fs.WriteAtomic` 会在 `Close()` 与 `Rename()` 前显式调用 `Sync()`，在较早的 `Lin 0.20.2` Linux 运行时上 `File.Sync()` 仅调用 `fflush` 而非 `fsync`。
 - **无密钥校验尾边界**：若攻击者篡改密文的同时重新计算了无密钥的尾部 SHA-256，AES-256-GCM 仍会拒绝解密，但此时返回 `AuthFailed` 而非 `Corrupted`。
 - **尽力而为的内存清零**：`grove.crypto.ZeroizeBytes` 仅在用户态覆写派生密钥缓冲，无法阻止操作系统换出或托管堆中已存在的字符串副本。
 - **安全审计声明**：本实现尚未经过独立第三方密码学安全审计。
 
-## 性能基线
+## 历史性能基线
 
-测试环境：`Lin 0.20.2`（`aarch64-macos`，`samples=5, warmup=50ms, time=200ms`）：
+以下为 `0.1.3` `std.crypto`、SIMD UTF-8 与 `SealInto` 优化前在 **Lin 0.20.2**（`aarch64-macos`，`samples=5, warmup=50ms, time=200ms`）采集的历史基线：
 
 ```bash
 lin bench . --samples 5 --time 200ms

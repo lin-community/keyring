@@ -1,10 +1,26 @@
 # keyring
 
-Pure-Lin encrypted local secret vault and uniform keyring abstraction powered by Argon2id (`argon2`), AES-256-GCM (`crypto`), atomic persistence (`grove.fs.WriteAtomic`), and in-memory key zeroization (`grove.crypto.ZeroizeBytes`).
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin encrypted local secret vault and uniform keyring abstraction powered by Argon2id (`lin-community/argon2`), AES-256-GCM (`std.crypto`), atomic persistence (`grove.fs.WriteAtomic`), and in-memory key zeroization (`grove.crypto.ZeroizeBytes`).
 
 - **100% pure Lin** — zero `std.ffi`, zero `@Extern`, zero `@Link`, zero `unsafe`, zero external processes.
 - **Cross-platform consistent** — works identically on Linux, macOS, and Windows (pure Sans-IO codec and `MemoryKeyring` stay decoupled from filesystem I/O).
 - **Dyn-safe trait** — all `KeyringBackend` methods take `self`, allowing `dyn KeyringBackend` dispatch.
+
+## Recent Changes (`0.1.3`)
+
+- Migrated AES-256-GCM encryption/decryption to `std.crypto`, removing the external `lin-community/crypto` dependency and upgrading to Lin `>=0.22.0`.
+- Added SIMD UTF-8 validation, single-buffer `SealInto`, and zero-alloc composite entry decoding.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/keyring" = "0.1.3"
+```
+
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/argon2 >=0.1.1`, `lin-community/grove >=0.7.0` (`features = ["crypto"]`).
 
 ## Quick Start
 
@@ -78,14 +94,14 @@ Key protections:
 ## Known Limitations
 
 - **File-backed vault vs. OS native keychains**: This package is a pure-Lin encrypted local vault and does not bind to macOS Keychain, Windows Credential Manager, or Linux Secret Service (no FFI).
-- **Linux `File.Sync()` under Lin 0.20.2**: `grove.fs.WriteAtomic` calls `Sync()` before `Close()` and `Rename()`, but on Linux under [Lin 0.20.2](https://github.com/linlang-dev/lin) `File.Sync()` currently invokes `fflush` rather than `fsync`.
+- **Linux `File.Sync()` historical note**: `grove.fs.WriteAtomic` calls `Sync()` before `Close()` and `Rename()`, though on Linux under older Lin `0.20.2` runtimes `File.Sync()` invoked `fflush` rather than `fsync`.
 - **Unkeyed trailer limitation**: If an attacker modifies ciphertext bytes *and* also recomputes the unkeyed trailing SHA-256 digest, AES-256-GCM still rejects the vault, returning `AuthFailed` rather than `Corrupted`.
 - **Best-effort zeroization**: Memory wiping relies on `grove.crypto.ZeroizeBytes` in user space and cannot prevent OS swap or GC-copied string remnants in managed heaps.
 - **Security audit disclaimer**: This implementation has not undergone an independent third-party cryptographic audit.
 
-## Performance Baselines
+## Historical Performance Baseline
 
-Measured on `Lin 0.20.2` (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`):
+Historical baseline measured on **Lin 0.20.2** (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`), prior to the `0.1.3` `std.crypto`, SIMD UTF-8, and `SealInto` optimizations:
 
 ```bash
 lin bench . --samples 5 --time 200ms
