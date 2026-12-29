@@ -1,50 +1,95 @@
 //! Thread-safe in-memory keyring backend.
 //!
-//! Stores entries inside a heap-boxed `MemKeyringState` protected by a sibling
-//! `Channel[Bool](1)` mutex lock (C4 / C7).
+//! Stores secret bytes inside a heap-boxed `MemKeyringState` protected by a
+//! `KeyringLock` (`Channel[Bool](1)` when `BuildTarget.HAS_THREADS`, single-thread
+//! no-op fallback on `wasm32-wasi` and other single-threaded targets).
+//! Overwritten or deleted secret byte buffers are zeroized in-place via
+//! `grove.crypto.ZeroizeBytes`.
 
-struct MemKeyringState {
-	entries: Map[String, String]
-	limits: KeyringLimits
+import grove.crypto as gcrypto
+
+@When(BuildTarget.HAS_THREADS)
+struct KeyringLock {
+	ch: Channel[Bool]
 }
 
-fun NewMutexChannel() -> Channel[Bool] {
+@When(!BuildTarget.HAS_THREADS)
+struct KeyringLock {}
+
+@When(BuildTarget.HAS_THREADS)
+fun NewKeyringLock() -> KeyringLock {
 	let ch: Channel[Bool] = Channel[Bool].New(1)
 	_ = ch.TrySend(true)
-	ch
+	KeyringLock{ ch: ch }
 }
 
-fun AcquireLock(ch: Channel[Bool]) {
-	_ = <-ch
+@When(!BuildTarget.HAS_THREADS)
+fun NewKeyringLock() -> KeyringLock {
+	KeyringLock{}
 }
 
-fun ReleaseLock(ch: Channel[Bool]) {
-	match ch <- true {
+@When(BuildTarget.HAS_THREADS)
+fun AcquireLock(lk: KeyringLock) {
+	_ = <-lk.ch
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun AcquireLock(_lk: KeyringLock) {}
+
+@When(BuildTarget.HAS_THREADS)
+fun ReleaseLock(lk: KeyringLock) {
+	match lk.ch <- true {
 		.Ok(_) => {}
 		.Err(_) => {}
 	}
 }
 
+@When(!BuildTarget.HAS_THREADS)
+fun ReleaseLock(_lk: KeyringLock) {}
+
+/// Zeroizes every secret byte buffer in `entries` and clears the map.
+fun ZeroizeSecretEntriesMap(entries: Map[String, List[U8]]) {
+	let keys = entries.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		match entries.Get(k) {
+			.Some(buf) => {
+				var b = buf
+				gcrypto.ZeroizeBytes(var b)
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	entries.Clear()
+}
+
+struct MemKeyringState {
+	entries: Map[String, List[U8]]
+	limits: KeyringLimits
+}
+
 /// In-memory `KeyringBackend` suitable for tests, ephemeral sessions, and caching.
 pub struct MemoryKeyring {
 	state: ^MemKeyringState
-	lock: Channel[Bool]
+	lock: KeyringLock
 }
 
 def MemoryKeyring {
 	/// Creates a new empty `MemoryKeyring` with `KeyringLimits.Default()`.
 	pub fun New() -> MemoryKeyring {
-		let entries: Map[String, String] = Map[String, String].New()
+		let entries: Map[String, List[U8]] = Map[String, List[U8]].New()
 		let st = box MemKeyringState{ entries: entries; limits: KeyringLimits.Default() }
-		MemoryKeyring{ state: st; lock: NewMutexChannel() }
+		MemoryKeyring{ state: st; lock: NewKeyringLock() }
 	}
 
 	/// Creates a new empty `MemoryKeyring` enforcing custom `limits`.
 	pub fun NewWithLimits(limits: KeyringLimits) -> MemoryKeyring ! KeyringError {
 		try limits.Validate()
-		let entries: Map[String, String] = Map[String, String].New()
+		let entries: Map[String, List[U8]] = Map[String, List[U8]].New()
 		let st = box MemKeyringState{ entries: entries; limits: limits }
-		.Ok(MemoryKeyring{ state: st; lock: NewMutexChannel() })
+		.Ok(MemoryKeyring{ state: st; lock: NewKeyringLock() })
 	}
 }
 
@@ -68,7 +113,7 @@ def MemoryKeyring: KeyringBackend {
 		}
 		let key = ComposeEntryKey(service, account)
 		let res: String ! KeyringError = match (*self.state).entries.Get(key) {
-			.Some(val) => .Ok(val)
+			.Some(buf) => .Ok(String.FromBytes(buf.AsSlice()))
 			.None => .Err(KeyringError.New(.NotFound, "entry not found"))
 		}
 		ReleaseLock(self.lock)
@@ -100,7 +145,8 @@ def MemoryKeyring: KeyringBackend {
 			}
 		}
 		let key = ComposeEntryKey(service, account)
-		let exists = match (*self.state).entries.Get(key) {
+		let prevOpt = (*self.state).entries.Get(key)
+		let exists = match prevOpt {
 			.Some(_) => true
 			.None => false
 		}
@@ -108,7 +154,14 @@ def MemoryKeyring: KeyringBackend {
 			ReleaseLock(self.lock)
 			return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
 		}
-		(*self.state).entries.Set(key, secret)
+		match prevOpt {
+			.Some(oldBuf) => {
+				var b = oldBuf
+				gcrypto.ZeroizeBytes(var b)
+			}
+			.None => {}
+		}
+		(*self.state).entries.Set(key, StrToByteList(secret))
 		ReleaseLock(self.lock)
 		.Ok(.())
 	}
@@ -131,12 +184,15 @@ def MemoryKeyring: KeyringBackend {
 			}
 		}
 		let key = ComposeEntryKey(service, account)
-		let existed = match (*self.state).entries.Get(key) {
-			.Some(_) => true
+		let prevOpt = (*self.state).entries.Get(key)
+		let existed = match prevOpt {
+			.Some(oldBuf) => {
+				var b = oldBuf
+				gcrypto.ZeroizeBytes(var b)
+				_ = (*self.state).entries.Delete(key)
+				true
+			}
 			.None => false
-		}
-		if existed {
-			_ = (*self.state).entries.Delete(key)
 		}
 		ReleaseLock(self.lock)
 		.Ok(existed)
@@ -152,7 +208,7 @@ def MemoryKeyring: KeyringBackend {
 				return .Err(e)
 			}
 		}
-		let accounts = CollectServiceAccounts((*self.state).entries, service)
+		let accounts = CollectServiceAccountsBytes((*self.state).entries, service)
 		ReleaseLock(self.lock)
 		.Ok(accounts)
 	}

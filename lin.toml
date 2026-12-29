@@ -1,6 +1,6 @@
 [package]
 name = "keyring"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin encrypted secret vault and keyring abstraction using Argon2id and AES-256-GCM with atomic writes and zeroization."

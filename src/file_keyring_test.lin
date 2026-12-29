@@ -345,14 +345,27 @@ fun TestEncryptedFileKeyringLockZeroizesKeyAndRejectsOps(t: ^testing.Test) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
 	}
+	let composite = ComposeEntryKey("db", "root")
+	let cachedSecret = match (*v.state).entries.Get(composite) {
+		.Some(b) => b
+		.None => {
+			t.Fail("expected cached secret buffer")
+			return
+		}
+	}
 	t.Assert(!v.IsLocked())
 	v.Lock()
 	t.Assert(v.IsLocked())
-	// White-box check: derived 32-byte key in memory must be all zero bytes.
+	// White-box check: derived 32-byte key AND cached secret buffer in memory must be all zero bytes.
 	t.Equal((*v.state).key.Len(), VAULT_KEY_LEN)
 	var i: I64 = 0
 	for i < (*v.state).key.Len() {
 		t.Equal((*v.state).key[i], 0u8, "key byte not zeroized at index " + i.ToString())
+		i += 1
+	}
+	i = 0
+	for i < cachedSecret.Len() {
+		t.Equal(cachedSecret[i], 0u8, "cached secret byte not zeroized on Lock at index " + i.ToString())
 		i += 1
 	}
 	t.Equal((*v.state).entries.Len(), 0)

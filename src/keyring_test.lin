@@ -105,6 +105,7 @@ fun ReadU32LETest(data: Slice[U8], off: I64) -> U32 {
 }
 
 // Keep concurrent --race test first in the file (C19).
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentMemoryAndFileKeyringRace(t: ^testing.Test) {
 	let mem = MemoryKeyring.New()
@@ -300,6 +301,62 @@ fun TestMemoryKeyringCrudAndDynBackend(t: ^testing.Test) {
 	match mem.Get("服务", "账户") {
 		.Ok(v) => t.Equal(v, "")
 		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestMemoryKeyringZeroizesSecretsOnOverwriteAndDelete(t: ^testing.Test) {
+	let mem = MemoryKeyring.New()
+	match mem.Set("vault", "api", "super-secret-initial") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let composite = ComposeEntryKey("vault", "api")
+	let buf1 = match (*mem.state).entries.Get(composite) {
+		.Some(b) => b
+		.None => {
+			t.Fail("expected stored byte buffer")
+			return
+		}
+	}
+	t.Equal(buf1.Len(), 20)
+
+	// Overwriting the entry must zeroize the previous secret buffer in-place.
+	match mem.Set("vault", "api", "rotated-secret-value") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < buf1.Len() {
+		t.Equal(buf1[i], 0u8, "overwritten secret byte not zeroized at index " + i.ToString())
+		i += 1
+	}
+
+	let buf2 = match (*mem.state).entries.Get(composite) {
+		.Some(b) => b
+		.None => {
+			t.Fail("expected rotated byte buffer")
+			return
+		}
+	}
+	// Deleting the entry must zeroize the deleted secret buffer in-place.
+	match mem.Delete("vault", "api") {
+		.Ok(deleted) => t.Assert(deleted, "expected entry deleted")
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	i = 0
+	for i < buf2.Len() {
+		t.Equal(buf2[i], 0u8, "deleted secret byte not zeroized at index " + i.ToString())
+		i += 1
 	}
 }
 

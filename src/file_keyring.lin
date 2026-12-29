@@ -1,8 +1,7 @@
 //! File-backed encrypted keyring using Argon2id, AES-256-GCM, and atomic writes.
 //!
 //! Uses `grove.fs.WriteAtomic` for crash-safe persistence (write temp file ->
-//! `Sync()` -> `Close()` -> `Rename`). Note C17 (`#ISSUE-065`): on Linux under
-//! `Lin 0.20.2`, `File.Sync()` calls `fflush` rather than `fsync`.
+//! `Sync()` -> `Close()` -> `Rename`).
 
 @file:When(BuildTarget.HAS_FS)
 
@@ -16,19 +15,20 @@ struct EncryptedVaultState {
 	path: String
 	header: List[U8]
 	key: List[U8]
-	entries: Map[String, String]
+	entries: Map[String, List[U8]]
 	limits: KeyringLimits
 	locked: Bool
 }
 
 /// Encrypted local secret vault implementing `KeyringBackend`.
 ///
-/// The derived 32-byte AES-256 key is held in memory only while unlocked.
-/// Calling `Lock()` wipes the key bytes with `grove.crypto.ZeroizeBytes` and
-/// clears cached entries; subsequent operations return `KeyringErrorKind.Locked`.
+/// The derived 32-byte AES-256 key and cached secret byte buffers are held in
+/// memory only while unlocked. Calling `Lock()` wipes the key bytes and every
+/// cached secret buffer with `grove.crypto.ZeroizeBytes` and clears entries;
+/// subsequent operations return `KeyringErrorKind.Locked`.
 pub struct EncryptedFileKeyring {
 	state: ^EncryptedVaultState
-	lock: Channel[Bool]
+	lock: KeyringLock
 }
 
 fun ValidateVaultPath(path: String) -> Unit ! KeyringError {
@@ -99,29 +99,60 @@ fun GenerateVaultNonce() -> List[U8] ! KeyringError {
 	}
 }
 
-fun PersistEntriesAtomic(
-	path: String,
-	header: List[U8],
-	key: List[U8],
-	entries: Map[String, String],
-	limits: KeyringLimits,
-) -> Unit ! KeyringError {
-	let nonce = try GenerateVaultNonce()
-	let envelope = try SealVaultEnvelope(header, key, nonce.AsSlice(), entries, limits)
-	match gfs.WriteAtomic(path, envelope.AsSlice()) {
-		.Ok(_) => .Ok(.())
-		.Err(e) => .Err(KeyringError.New(.Io, "atomic vault write failed: " + e.ToString()))
+fun StringMapToByteMap(src: Map[String, String]) -> Map[String, List[U8]] {
+	let dst: Map[String, List[U8]] = Map[String, List[U8]].New()
+	let keys = src.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		match src.Get(k) {
+			.Some(v) => dst.Set(k, StrToByteList(v))
+			.None => {}
+		}
+		i += 1
 	}
+	dst
 }
 
-fun CloneEntriesMap(src: Map[String, String]) -> Map[String, String] {
+fun ByteMapToStringMap(src: Map[String, List[U8]]) -> Map[String, String] {
 	let dst: Map[String, String] = Map[String, String].New()
 	let keys = src.Keys()
 	var i: I64 = 0
 	for i < keys.Len() {
 		let k = keys[i]
 		match src.Get(k) {
-			.Some(v) => dst.Set(k, v)
+			.Some(v) => dst.Set(k, String.FromBytes(v.AsSlice()))
+			.None => {}
+		}
+		i += 1
+	}
+	dst
+}
+
+fun PersistEntriesAtomic(
+	path: String,
+	header: List[U8],
+	key: List[U8],
+	entries: Map[String, List[U8]],
+	limits: KeyringLimits,
+) -> Unit ! KeyringError {
+	let nonce = try GenerateVaultNonce()
+	let strEntries = ByteMapToStringMap(entries)
+	let envelope = try SealVaultEnvelope(header, key, nonce.AsSlice(), strEntries, limits)
+	match gfs.WriteAtomic(path, envelope.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(KeyringError.New(.Io, "atomic vault write failed: " + e.ToString()))
+	}
+}
+
+fun CloneEntriesMap(src: Map[String, List[U8]]) -> Map[String, List[U8]] {
+	let dst: Map[String, List[U8]] = Map[String, List[U8]].New()
+	let keys = src.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		match src.Get(k) {
+			.Some(v) => dst.Set(k, SliceToByteList(v.AsSlice()))
 			.None => {}
 		}
 		i += 1
@@ -167,11 +198,11 @@ def EncryptedFileKeyring {
 					path: path
 					header: opened.header
 					key: opened.key
-					entries: opened.entries
+					entries: StringMapToByteMap(opened.entries)
 					limits: limits
 					locked: false
 				}
-				.Ok(EncryptedFileKeyring{ state: st; lock: NewMutexChannel() })
+				.Ok(EncryptedFileKeyring{ state: st; lock: NewKeyringLock() })
 			}
 			.Err(e) => {
 				if e.kind != .NotFound {
@@ -183,7 +214,7 @@ def EncryptedFileKeyring {
 				}
 				let header = try EncodeVaultHeader(kdfParams, salt.AsSlice())
 				var key = try DeriveVaultKey(masterPassword, salt.AsSlice(), kdfParams)
-				let empty: Map[String, String] = Map[String, String].New()
+				let empty: Map[String, List[U8]] = Map[String, List[U8]].New()
 				match PersistEntriesAtomic(path, header, key, empty, limits) {
 					.Ok(_) => {}
 					.Err(err) => {
@@ -199,12 +230,13 @@ def EncryptedFileKeyring {
 					limits: limits
 					locked: false
 				}
-				.Ok(EncryptedFileKeyring{ state: st; lock: NewMutexChannel() })
+				.Ok(EncryptedFileKeyring{ state: st; lock: NewKeyringLock() })
 			}
 		}
 	}
 
-	/// Locks the vault and wipes the in-memory derived key with `grove.crypto.ZeroizeBytes`.
+	/// Locks the vault and wipes the in-memory derived key and cached secret buffers
+	/// with `grove.crypto.ZeroizeBytes`.
 	///
 	/// Calling `Lock()` multiple times is safe and idempotent. Subsequent calls
 	/// to `Get`, `Set`, `Delete`, and `ListAccounts` return `KeyringErrorKind.Locked`.
@@ -212,7 +244,8 @@ def EncryptedFileKeyring {
 		AcquireLock(self.lock)
 		if !(*self.state).locked {
 			gcrypto.ZeroizeBytes(var (*self.state).key)
-			(*self.state).entries = Map[String, String].New()
+			ZeroizeSecretEntriesMap((*self.state).entries)
+			(*self.state).entries = Map[String, List[U8]].New()
 			(*self.state).locked = true
 		}
 		ReleaseLock(self.lock)
@@ -251,7 +284,7 @@ def EncryptedFileKeyring: KeyringBackend {
 		}
 		let key = ComposeEntryKey(service, account)
 		let res: String ! KeyringError = match (*self.state).entries.Get(key) {
-			.Some(val) => .Ok(val)
+			.Some(buf) => .Ok(String.FromBytes(buf.AsSlice()))
 			.None => .Err(KeyringError.New(.NotFound, "entry not found"))
 		}
 		ReleaseLock(self.lock)
@@ -296,14 +329,23 @@ def EncryptedFileKeyring: KeyringBackend {
 			return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
 		}
 		let candidate = CloneEntriesMap((*self.state).entries)
-		candidate.Set(entryKey, secret)
+		match candidate.Get(entryKey) {
+			.Some(oldCopy) => {
+				var b = oldCopy
+				gcrypto.ZeroizeBytes(var b)
+			}
+			.None => {}
+		}
+		candidate.Set(entryKey, StrToByteList(secret))
 		match PersistEntriesAtomic((*self.state).path, (*self.state).header, (*self.state).key, candidate, limits) {
 			.Ok(_) => {
+				ZeroizeSecretEntriesMap((*self.state).entries)
 				(*self.state).entries = candidate
 				ReleaseLock(self.lock)
 				.Ok(.())
 			}
 			.Err(e) => {
+				ZeroizeSecretEntriesMap(candidate)
 				ReleaseLock(self.lock)
 				.Err(e)
 			}
@@ -341,14 +383,23 @@ def EncryptedFileKeyring: KeyringBackend {
 			return .Ok(false)
 		}
 		let candidate = CloneEntriesMap((*self.state).entries)
+		match candidate.Get(entryKey) {
+			.Some(delCopy) => {
+				var b = delCopy
+				gcrypto.ZeroizeBytes(var b)
+			}
+			.None => {}
+		}
 		_ = candidate.Delete(entryKey)
 		match PersistEntriesAtomic((*self.state).path, (*self.state).header, (*self.state).key, candidate, limits) {
 			.Ok(_) => {
+				ZeroizeSecretEntriesMap((*self.state).entries)
 				(*self.state).entries = candidate
 				ReleaseLock(self.lock)
 				.Ok(true)
 			}
 			.Err(e) => {
+				ZeroizeSecretEntriesMap(candidate)
 				ReleaseLock(self.lock)
 				.Err(e)
 			}
@@ -369,7 +420,7 @@ def EncryptedFileKeyring: KeyringBackend {
 				return .Err(e)
 			}
 		}
-		let accounts = CollectServiceAccounts((*self.state).entries, service)
+		let accounts = CollectServiceAccountsBytes((*self.state).entries, service)
 		ReleaseLock(self.lock)
 		.Ok(accounts)
 	}

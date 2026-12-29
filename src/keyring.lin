@@ -134,8 +134,8 @@ pub trait KeyringBackend {
 pub fun IsValidUtf8(data: Slice[U8]) -> Bool {
 	let n = data.Len()
 	var i: I64 = 0
-	// SAFETY: `0 <= i <= n == data.Len()`; SIMD fast-path checks overflow-safe subtraction `n - i >= 16`.
 	fixed (data) {
+		// SAFETY: `0 <= i <= n == data.Len()`; SIMD fast-path checks overflow-safe subtraction `n - i >= 16`.
 		unsafe {
 			let p = data.AsPtr()
 			if n >= 16 {
@@ -260,9 +260,9 @@ fun ComposeEntryKeyBytes(svcBytes: Slice[U8], accBytes: Slice[U8]) -> String {
 		// SAFETY: `buf` is a fixed 513-byte stack buffer fully written over `[0..total]` before being read below.
 		let buf: Array[U8, 513] = unsafe mem.Uninit[Array[U8, 513]]()
 		let bs = buf.AsSlice()
-		// SAFETY: `sLen + 1 + aLen == total <= 513`, so `[0..sLen]`, `[sLen]`, and `[sLen+1..total]`
-		// are all strictly within `buf` (513B) and initialized before `String.FromBytes(bs[0..total])`.
 		fixed (bs, svcBytes, accBytes) {
+			// SAFETY: `sLen + 1 + aLen == total <= 513`, so `[0..sLen]`, `[sLen]`, and `[sLen+1..total]`
+			// are all strictly within `buf` (513B) and initialized before `String.FromBytes(bs[0..total])`.
 			unsafe {
 				let dst = bs.AsPtr()
 				if sLen > 0 {
@@ -319,6 +319,24 @@ fun SplitEntryKey(key: String) -> ?EntryKeyPair {
 /// Sorts `items` lexicographically in place (`O(N log N)`).
 fun SortStringsInPlace(items: List[String]) {
 	items.Sort()
+}
+
+/// Lists sorted account names for `service` from an entries byte-buffer map.
+fun CollectServiceAccountsBytes(entries: Map[String, List[U8]], service: String) -> List[String] {
+	let prefix = service + "\0"
+	let prefixLen = prefix.Len()
+	let out: List[String] = []
+	let keys = entries.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		if k.StartsWith(prefix) {
+			out.Push(k.Slice(prefixLen, k.Len()))
+		}
+		i += 1
+	}
+	out.Sort()
+	out
 }
 
 /// Lists sorted account names for `service` from an entries map.
