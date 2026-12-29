@@ -257,6 +257,7 @@ fun ComposeEntryKeyBytes(svcBytes: Slice[U8], accBytes: Slice[U8]) -> String {
 	let aLen = accBytes.Len()
 	if sLen <= 512 && aLen <= 512 - sLen {
 		let total = sLen + 1 + aLen
+		// SAFETY: `buf` is a fixed 513-byte stack buffer fully written over `[0..total]` before being read below.
 		let buf: Array[U8, 513] = unsafe mem.Uninit[Array[U8, 513]]()
 		let bs = buf.AsSlice()
 		// SAFETY: `sLen + 1 + aLen == total <= 513`, so `[0..sLen]`, `[sLen]`, and `[sLen+1..total]`

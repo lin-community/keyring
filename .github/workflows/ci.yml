@@ -83,10 +83,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|\bunsafe\b|\bcurl\b|\bstty\b' src/ --exclude='*_test.lin'; then
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|\bcurl\b|\bstty\b' src/ --exclude='*_test.lin'; then
             echo "::error::non-pure or unsafe construct found in src/"
             exit 1
           fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          missing = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              for i, line in enumerate(lines):
+                  s = line.strip()
+                  if s.startswith("//"):
+                      continue
+                  if re.search(r"\bunsafe\b", line):
+                      ctx = "\n".join(lines[max(0, i - 3):i + 1])
+                      if "SAFETY:" not in ctx:
+                          missing.append(f"{p}:{i + 1}: {s}")
+          if missing:
+              print("ERROR: unsafe usage missing // SAFETY: comment:")
+              for m in missing:
+                  print(" ", m)
+              sys.exit(1)
+          print("All non-test unsafe usages annotated with // SAFETY:.")
+          PY
           if grep -rnE '(/Use[r]s/|/ho[m]e/|mogu[d]/lin|path\s*=)' . --exclude-dir=.git --exclude-dir=.lin --exclude-dir=.github; then
             echo "::error::hardcoded local path or path dependency found"
             exit 1

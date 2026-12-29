@@ -64,6 +64,7 @@ fun PushU32LE(out: List[U8], val: U32) {
 	}
 	let s = out.AsSlice()
 	fixed (s) {
+		// SAFETY: Reserve(4) + SetLen(old + 4) guarantees 4 valid writable bytes at `old` within pinned slice `s`.
 		unsafe {
 			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, val)
 		}
