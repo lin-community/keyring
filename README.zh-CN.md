@@ -8,19 +8,20 @@
 - **跨平台一致**：Linux、macOS 与 Windows 行为完全一致；纯 Sans-IO 编解码核与 `MemoryKeyring` 与文件系统 IO 解耦。
 - **动态分发友好**：`KeyringBackend` 全部方法接收者均为 `self`，支持 `dyn KeyringBackend`。
 
-## 近期变更（`0.1.3`）
+## 近期变更（`0.1.5`）
 
-- 将 AES-256-GCM 加解密迁移至 `std.crypto`，移除外部 `lin-community/crypto` 依赖并升级至 Lin `>=0.22.0`。
-- 新增 SIMD UTF-8 校验、单缓冲 `SealInto` 与零分配复合条目解码。
+- 全面移除剩余 6 处 `unsafe`（`6 -> 0 unsafe`），以 100% 安全纯 Lin 实现 UTF-8 校验、小端编解码与栈缓冲复合键拼接。
+- 升级 `lin-community/grove >=0.8.3`（`features = ["crypto"]`）并刷新 `lin.lock`（`argon2`、`bytes`）。
+- 补齐 Windows CI `core.autocrlf false` 防护并合并单遍 `IsValidUtf8NoControl` 校验。
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/keyring" = "0.1.3"
+"lin-community/keyring" = "^0.1.5"
 ```
 
-要求 Lin `>=0.22.0`。依赖：`lin-community/argon2 >=0.1.1`、`lin-community/grove >=0.7.0`（`features = ["crypto"]`）。
+要求 Lin `>=0.22.0-rc.1`。依赖：`lin-community/argon2 >=0.1.1`、`lin-community/grove >=0.8.3`（`features = ["crypto"]`）。
 
 ## 快速上手
 
@@ -99,20 +100,16 @@ pub fun DemoMemory() -> List[String] ! keyring.KeyringError {
 - **尽力而为的内存清零**：`grove.crypto.ZeroizeBytes` 仅在用户态覆写派生密钥缓冲，无法阻止操作系统换出或托管堆中已存在的字符串副本。
 - **安全审计声明**：本实现尚未经过独立第三方密码学安全审计。
 
-## 历史性能基线
+## 性能基准
 
-以下为 `0.1.3` `std.crypto`、SIMD UTF-8 与 `SealInto` 优化前在 **Lin 0.20.2**（`aarch64-macos`，`samples=5, warmup=50ms, time=200ms`）采集的历史基线：
+在 **Lin 0.22.0-rc.1**（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms .`）下实测：
 
-```bash
-lin bench . --samples 5 --time 200ms
-```
-
-| 基准用例 | Median | +/- | Mean | 吞吐 | B/op | allocs/op |
+| 基准用例 | 优化前（`0.1.4`） | 优化后（`0.1.5`，`0 unsafe`） | 加速比 | 吞吐 | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchMemoryKeyringGetSet` | `9.1 us` | `10.8%` | `9.6 us` | `-` | `222 B` | `10` |
-| `BenchVaultSeal100Entries` | `5.3 ms` | `12.3%` | `5.6 ms` | `-` | `41.6 KB` | `188` |
-| `BenchVaultOpen100Entries` | `8.1 ms` | `9.2%` | `8.3 ms` | `0.8 MB/s` | `189.8 KB` | `1030` |
-| `BenchDeriveVaultKeyFast` | `2.1 ms` | `9.7%` | `2.2 ms` | `-` | `149.6 KB` | `502` |
+| `BenchMemoryKeyringGetSet` | `1.1 us (11a)` | `1.2 us (9a)` | `-2 allocs` | `-` | `178 B` | `9` |
+| `BenchVaultSeal100Entries` | `85.6 us (11a)` | `74.2 us (11a)` | `1.15x` | `-` | `16.8 KB` | `11` |
+| `BenchVaultOpen100Entries` | `774.3 us (721a)` | `122.3 us (227a)` | `6.33x` | `51.4 MB/s` | `84.9 KB` | `227` |
+| `BenchDeriveVaultKeyFast` | `635.2 us (502a)` | `47.9 us (8a)` | `13.26x` | `-` | `64.2 KB` | `8` |
 
 ## 开发与校验
 

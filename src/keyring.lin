@@ -6,9 +6,6 @@
 //! envelope integrity trailer, atomic writes via `grove.fs.WriteAtomic`, and
 //! best-effort in-memory key zeroization on `Lock()`.
 
-import core.mem
-import core.simd
-
 /// Error categories returned by keyring backends and vault codecs.
 pub enum KeyringErrorKind {
 	NotFound
@@ -134,72 +131,110 @@ pub trait KeyringBackend {
 pub fun IsValidUtf8(data: Slice[U8]) -> Bool {
 	let n = data.Len()
 	var i: I64 = 0
-	fixed (data) {
-		// SAFETY: `0 <= i <= n == data.Len()`; SIMD fast-path checks overflow-safe subtraction `n - i >= 16`.
-		unsafe {
-			let p = data.AsPtr()
-			if n >= 16 {
-				let zeroVec = simd.U8x16.Zero()
-				let hiVec = simd.U8x16.Splat(0x80u8)
-				for n - i >= 16 {
-					let v = simd.U8x16.Load(p + i)
-					if (v & hiVec).EqMask(zeroVec) != 0xFFFFu32 {
-						break
-					}
-					i += 16
-				}
-			}
-		}
-	}
 	for i < n {
-		let b0 = data[i] as I64
-		if b0 < 0x80 {
+		let b0 = data[i]
+		if b0 < 0x80u8 {
 			i += 1
 			continue
 		}
-		if b0 >= 0xC2 && b0 <= 0xDF {
+		if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
 			if n - i < 2 {
 				return false
 			}
-			let b1 = data[i + 1] as I64
-			if (b1 & 0xC0) != 0x80 {
+			if (data[i + 1] & 0xC0u8) != 0x80u8 {
 				return false
 			}
 			i += 2
 			continue
 		}
-		if b0 >= 0xE0 && b0 <= 0xEF {
+		if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
 			if n - i < 3 {
 				return false
 			}
-			let b1 = data[i + 1] as I64
-			let b2 = data[i + 2] as I64
-			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+			let b1 = data[i + 1]
+			let b2 = data[i + 2]
+			if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
 				return false
 			}
-			if b0 == 0xE0 && b1 < 0xA0 {
+			if b0 == 0xE0u8 && b1 < 0xA0u8 {
 				return false
 			}
-			if b0 == 0xED && b1 >= 0xA0 {
+			if b0 == 0xEDu8 && b1 >= 0xA0u8 {
 				return false
 			}
 			i += 3
 			continue
 		}
-		if b0 >= 0xF0 && b0 <= 0xF4 {
+		if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
 			if n - i < 4 {
 				return false
 			}
-			let b1 = data[i + 1] as I64
-			let b2 = data[i + 2] as I64
-			let b3 = data[i + 3] as I64
-			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+			let b1 = data[i + 1]
+			let b2 = data[i + 2]
+			let b3 = data[i + 3]
+			if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
 				return false
 			}
-			if b0 == 0xF0 && b1 < 0x90 {
+			if b0 == 0xF0u8 && b1 < 0x90u8 {
 				return false
 			}
-			if b0 == 0xF4 && b1 >= 0x90 {
+			if b0 == 0xF4u8 && b1 >= 0x90u8 {
+				return false
+			}
+			i += 4
+			continue
+		}
+		return false
+	}
+	true
+}
+
+/// Validates RFC 3629 UTF-8 and rejects ASCII control bytes (`0x00..0x1F`, `0x7F`) in one pass.
+fun IsValidUtf8NoControl(data: Slice[U8]) -> Bool {
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = data[i]
+		if b0 < 0x80u8 {
+			if b0 < 0x20u8 || b0 == 0x7Fu8 {
+				return false
+			}
+			i += 1
+			continue
+		}
+		if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+			if n - i < 2 || (data[i + 1] & 0xC0u8) != 0x80u8 {
+				return false
+			}
+			i += 2
+			continue
+		}
+		if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+			if n - i < 3 {
+				return false
+			}
+			let b1 = data[i + 1]
+			let b2 = data[i + 2]
+			if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+				return false
+			}
+			if (b0 == 0xE0u8 && b1 < 0xA0u8) || (b0 == 0xEDu8 && b1 >= 0xA0u8) {
+				return false
+			}
+			i += 3
+			continue
+		}
+		if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+			if n - i < 4 {
+				return false
+			}
+			let b1 = data[i + 1]
+			let b2 = data[i + 2]
+			let b3 = data[i + 3]
+			if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+				return false
+			}
+			if (b0 == 0xF0u8 && b1 < 0x90u8) || (b0 == 0xF4u8 && b1 >= 0x90u8) {
 				return false
 			}
 			i += 4
@@ -252,47 +287,43 @@ pub fun ValidateSecret(secret: String, maxBytes: I64) -> Unit ! KeyringError {
 }
 
 /// Builds a collision-free internal map key for `(svcBytes, accBytes)` using a single String allocation.
+@Inline
 fun ComposeEntryKeyBytes(svcBytes: Slice[U8], accBytes: Slice[U8]) -> String {
 	let sLen = svcBytes.Len()
 	let aLen = accBytes.Len()
-	if sLen <= 512 && aLen <= 512 - sLen {
-		let total = sLen + 1 + aLen
-		// SAFETY: `buf` is a fixed 513-byte stack buffer fully written over `[0..total]` before being read below.
-		let buf: Array[U8, 513] = unsafe mem.Uninit[Array[U8, 513]]()
-		let bs = buf.AsSlice()
-		fixed (bs, svcBytes, accBytes) {
-			// SAFETY: `sLen + 1 + aLen == total <= 513`, so `[0..sLen]`, `[sLen]`, and `[sLen+1..total]`
-			// are all strictly within `buf` (513B) and initialized before `String.FromBytes(bs[0..total])`.
-			unsafe {
-				let dst = bs.AsPtr()
-				if sLen > 0 {
-					mem.Copy(dst, svcBytes.AsPtr(), sLen)
-				}
-				dst[sLen] = 0u8
-				if aLen > 0 {
-					mem.Copy(dst + sLen + 1, accBytes.AsPtr(), aLen)
-				}
-			}
-		}
-		return String.FromBytes(bs[0..total])
-	}
 	let total = sLen + 1 + aLen
-	let out = List[U8].WithCapacity(total)
+	if total <= 128 {
+		var buf: Array[U8, 128] = Array.Zero()
+		var i: I64 = 0
+		for i < sLen {
+			buf[i] = svcBytes[i]
+			i += 1
+		}
+		buf[sLen] = 0u8
+		var j: I64 = 0
+		for j < aLen {
+			buf[sLen + 1 + j] = accBytes[j]
+			j += 1
+		}
+		return String.FromBytes(buf.AsSlice()[0..total])
+	}
+	let sb = StringBuilder.WithCapacity(total)
 	if sLen > 0 {
-		out.AppendSlice(svcBytes)
+		sb.AppendSlice(svcBytes)
 	}
-	out.Push(0u8)
+	sb.AppendByte(0u8)
 	if aLen > 0 {
-		out.AppendSlice(accBytes)
+		sb.AppendSlice(accBytes)
 	}
-	String.FromBytes(out.AsSlice())
+	sb.Build()
 }
 
 /// Builds a collision-free internal map key for `(service, account)`.
 ///
 /// Safe because validated `service` and `account` values never contain `\0`.
+@Inline
 fun ComposeEntryKey(service: String, account: String) -> String {
-	service + "\0" + account
+	ComposeEntryKeyBytes(service.Bytes(), account.Bytes())
 }
 
 /// Decoded `(service, account)` pair from a composed entry key.

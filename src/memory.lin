@@ -145,21 +145,17 @@ def MemoryKeyring: KeyringBackend {
 			}
 		}
 		let key = ComposeEntryKey(service, account)
-		let prevOpt = (*self.state).entries.Get(key)
-		let exists = match prevOpt {
-			.Some(_) => true
-			.None => false
-		}
-		if !exists && (*self.state).entries.Len() >= limits.maxEntries {
-			ReleaseLock(self.lock)
-			return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
-		}
-		match prevOpt {
+		match (*self.state).entries.Get(key) {
 			.Some(oldBuf) => {
 				var b = oldBuf
 				gcrypto.ZeroizeBytes(var b)
 			}
-			.None => {}
+			.None => {
+				if (*self.state).entries.Len() >= limits.maxEntries {
+					ReleaseLock(self.lock)
+					return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
+				}
+			}
 		}
 		(*self.state).entries.Set(key, StrToByteList(secret))
 		ReleaseLock(self.lock)

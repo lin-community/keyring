@@ -1,6 +1,6 @@
 [package]
 name = "keyring"
-version = "0.1.4"
+version = "0.1.5"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin encrypted secret vault and keyring abstraction using Argon2id and AES-256-GCM with atomic writes and zeroization."
@@ -9,4 +9,4 @@ license = "Apache-2.0"
 
 [dependencies]
 "lin-community/argon2" = ">=0.1.1"
-"lin-community/grove" = { version = ">=0.7.0", features = ["crypto"] }
+"lin-community/grove" = { version = ">=0.8.3", features = ["crypto"] }

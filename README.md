@@ -8,19 +8,20 @@ Pure-Lin encrypted local secret vault and uniform keyring abstraction powered by
 - **Cross-platform consistent** — works identically on Linux, macOS, and Windows (pure Sans-IO codec and `MemoryKeyring` stay decoupled from filesystem I/O).
 - **Dyn-safe trait** — all `KeyringBackend` methods take `self`, allowing `dyn KeyringBackend` dispatch.
 
-## Recent Changes (`0.1.3`)
+## Recent Changes (`0.1.5`)
 
-- Migrated AES-256-GCM encryption/decryption to `std.crypto`, removing the external `lin-community/crypto` dependency and upgrading to Lin `>=0.22.0`.
-- Added SIMD UTF-8 validation, single-buffer `SealInto`, and zero-alloc composite entry decoding.
+- Removed all 6 remaining `unsafe` blocks (`6 -> 0 unsafe`), replacing SIMD/unaligned-pointer helpers with 100% safe pure-Lin UTF-8 validation, endian codecs, and stack-buffered key composition.
+- Upgraded `lin-community/grove` to `>=0.8.3` (`features = ["crypto"]`) and refreshed `lin.lock` (`argon2`, `bytes`).
+- Added Windows `core.autocrlf false` CI guard and single-pass `IsValidUtf8NoControl` validation.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/keyring" = "0.1.3"
+"lin-community/keyring" = "^0.1.5"
 ```
 
-Requires Lin `>=0.22.0`. Dependencies: `lin-community/argon2 >=0.1.1`, `lin-community/grove >=0.7.0` (`features = ["crypto"]`).
+Requires Lin `>=0.22.0-rc.1`. Dependencies: `lin-community/argon2 >=0.1.1`, `lin-community/grove >=0.8.3` (`features = ["crypto"]`).
 
 ## Quick Start
 
@@ -99,20 +100,16 @@ Key protections:
 - **Best-effort zeroization**: Memory wiping relies on `grove.crypto.ZeroizeBytes` in user space and cannot prevent OS swap or GC-copied string remnants in managed heaps.
 - **Security audit disclaimer**: This implementation has not undergone an independent third-party cryptographic audit.
 
-## Historical Performance Baseline
+## Performance Baselines
 
-Historical baseline measured on **Lin 0.20.2** (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`), prior to the `0.1.3` `std.crypto`, SIMD UTF-8, and `SealInto` optimizations:
+Measured on **Lin 0.22.0-rc.1** (`aarch64-macos`, `lin bench --opt speed --samples 5 --time 200ms .`):
 
-```bash
-lin bench . --samples 5 --time 200ms
-```
-
-| Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
+| Benchmark | Before (`0.1.4`) | After (`0.1.5`, `0 unsafe`) | Speedup | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchMemoryKeyringGetSet` | `9.1 us` | `10.8%` | `9.6 us` | `-` | `222 B` | `10` |
-| `BenchVaultSeal100Entries` | `5.3 ms` | `12.3%` | `5.6 ms` | `-` | `41.6 KB` | `188` |
-| `BenchVaultOpen100Entries` | `8.1 ms` | `9.2%` | `8.3 ms` | `0.8 MB/s` | `189.8 KB` | `1030` |
-| `BenchDeriveVaultKeyFast` | `2.1 ms` | `9.7%` | `2.2 ms` | `-` | `149.6 KB` | `502` |
+| `BenchMemoryKeyringGetSet` | `1.1 us (11a)` | `1.2 us (9a)` | `-2 allocs` | `-` | `178 B` | `9` |
+| `BenchVaultSeal100Entries` | `85.6 us (11a)` | `74.2 us (11a)` | `1.15x` | `-` | `16.8 KB` | `11` |
+| `BenchVaultOpen100Entries` | `774.3 us (721a)` | `122.3 us (227a)` | `6.33x` | `51.4 MB/s` | `84.9 KB` | `227` |
+| `BenchDeriveVaultKeyFast` | `635.2 us (502a)` | `47.9 us (8a)` | `13.26x` | `-` | `64.2 KB` | `8` |
 
 ## Development
 

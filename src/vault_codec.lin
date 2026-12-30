@@ -24,7 +24,6 @@
 //! `KeyringErrorKind.AuthFailed`.
 
 import argon2
-import core.mem
 import grove.crypto as gcrypto
 import std.crypto
 import std.hash
@@ -56,32 +55,21 @@ struct OpenedVault {
 
 @Inline
 fun PushU32LE(out: List[U8], val: U32) {
-	let old = out.Len()
-	out.Reserve(4)
-	// SAFETY: Reserve(4) guarantees capacity >= old + 4; all 4 bytes are overwritten immediately.
-	unsafe {
-		out.SetLen(old + 4)
-	}
-	let s = out.AsSlice()
-	fixed (s) {
-		// SAFETY: Reserve(4) + SetLen(old + 4) guarantees 4 valid writable bytes at `old` within pinned slice `s`.
-		unsafe {
-			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, val)
-		}
-	}
+	let arr: Array[U8, 4] = [
+		(val & 0xFFu32) as U8, ((val >> 8u32) & 0xFFu32) as U8, ((val >> 16u32) & 0xFFu32) as U8,
+		((val >> 24u32) & 0xFFu32) as U8,
+	]
+	out.AppendSlice(arr.AsSlice())
 }
 
 @Inline
+@NoGC
 fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
 	if off < 0 || data.Len() - off < 4 {
 		panic "keyring: ReadU32LE out of bounds"
 	}
-	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `off`.
-	fixed (data) {
-		unsafe {
-			mem.ReadUnaligned[U32]((data.AsPtr() + off) as *U32)
-		}
-	}
+	(data[off] as U32) | ((data[off + 1] as U32) << 8u32) | ((data[off + 2] as U32) << 16u32) |
+		((data[off + 3] as U32) << 24u32)
 }
 
 /// Computes a safe upper bound on encrypted vault file size for `limits`.
@@ -298,11 +286,8 @@ pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Map
 			return .Err(KeyringError.New(.Corrupted, "invalid service length in vault payload"))
 		}
 		let svcSlice = plaintext[off..off + svcLen]
-		if !IsValidUtf8(svcSlice) {
-			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 service name in vault payload"))
-		}
-		if HasControlByteSlice(svcSlice) {
-			return .Err(KeyringError.New(.Corrupted, "service name contains forbidden control byte"))
+		if !IsValidUtf8NoControl(svcSlice) {
+			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 or control byte in service name"))
 		}
 		off += svcLen
 
@@ -315,11 +300,8 @@ pub fun DecodeEntriesPayload(plaintext: Slice[U8], limits: KeyringLimits) -> Map
 			return .Err(KeyringError.New(.Corrupted, "invalid account length in vault payload"))
 		}
 		let accSlice = plaintext[off..off + accLen]
-		if !IsValidUtf8(accSlice) {
-			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 account name in vault payload"))
-		}
-		if HasControlByteSlice(accSlice) {
-			return .Err(KeyringError.New(.Corrupted, "account name contains forbidden control byte"))
+		if !IsValidUtf8NoControl(accSlice) {
+			return .Err(KeyringError.New(.Corrupted, "invalid UTF-8 or control byte in account name"))
 		}
 		off += accLen
 
