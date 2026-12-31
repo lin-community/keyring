@@ -5,9 +5,9 @@ version = 1
 name = "argon2"
 git = "https://github.com/lin-community/argon2.git"
 requested = "version:>=0.1.1"
-rev = "4a51f516e24d2f340aaf770792a1d294506cee78"
+rev = "55ef3231a35a35b42d906cf9a88800ce5fadf9cd"
 pkg = "lin-community/argon2"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -41,9 +41,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "grove"
 git = "https://github.com/lin-community/grove.git"
 requested = "version:>=0.8.3"
-rev = "55e86fe2b947a6b70de0bc6be2b734872e8c5785"
+rev = "61ca90210d76648d3d6e3efb4583642238af0883"
 pkg = "lin-community/grove"
-version = "0.8.3"
+version = "0.8.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
