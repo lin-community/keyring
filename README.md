@@ -8,20 +8,20 @@ Pure-Lin encrypted local secret vault and uniform keyring abstraction powered by
 - **Cross-platform consistent** — works identically on Linux, macOS, and Windows (pure Sans-IO codec and `MemoryKeyring` stay decoupled from filesystem I/O).
 - **Dyn-safe trait** — all `KeyringBackend` methods take `self`, allowing `dyn KeyringBackend` dispatch.
 
-## Recent Changes (`0.1.5`)
+## Recent Changes (`0.1.7`)
 
-- Removed all 6 remaining `unsafe` blocks (`6 -> 0 unsafe`), replacing SIMD/unaligned-pointer helpers with 100% safe pure-Lin UTF-8 validation, endian codecs, and stack-buffered key composition.
-- Upgraded `lin-community/grove` to `>=0.8.3` (`features = ["crypto"]`) and refreshed `lin.lock` (`argon2`, `bytes`).
-- Added Windows `core.autocrlf false` CI guard and single-pass `IsValidUtf8NoControl` validation.
+- Replaced `Channel[Bool](1)` pseudo-locks with `Mutex`-backed locking (`Mutex[Unit]` in `MemoryKeyring`, `std.sync.RwLock[Unit]` in `EncryptedFileKeyring`).
+- Absorbed `grove@0.9.0` (`lin.lock` updated) and added `--include-tests` + `--opt speed` CI gates on `Lin 0.22.0`.
+- Kept 100% safe pure-Lin (`0 unsafe`, `0 FFI`) UTF-8 validation, endian codecs, and stack-buffered key composition.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/keyring" = "^0.1.5"
+"lin-community/keyring" = "^0.1.7"
 ```
 
-Requires Lin `>=0.22.0-rc.1`. Dependencies: `lin-community/argon2 >=0.1.1`, `lin-community/grove >=0.8.3` (`features = ["crypto"]`).
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/argon2 >=0.1.1`, `lin-community/grove >=0.8.3` (`features = ["crypto"]`).
 
 ## Quick Start
 
@@ -60,7 +60,7 @@ pub fun DemoMemory() -> List[String] ! keyring.KeyringError {
   - `VaultKdfParams { memoryKiB: U32 = 19456; iterations: U32 = 2; parallelism: U32 = 1 }`
 - **Trait**: `KeyringBackend` (`Get`, `Set`, `Delete`, `ListAccounts`, all `self` receivers).
 - **Backends**:
-  - `MemoryKeyring.New()` / `MemoryKeyring.NewWithLimits(limits)` (heap-boxed state + sibling `Channel[Bool](1)` lock).
+  - `MemoryKeyring.New()` / `MemoryKeyring.NewWithLimits(limits)` (heap-boxed state + `Mutex`-backed lock).
   - `EncryptedFileKeyring.Open(path, masterPassword, limits)` / `OpenWithParams(path, masterPassword, limits, kdfParams)` / `Lock(self)` / `IsLocked(self)`.
 - **Pure Sans-IO Vault Helpers**: `EncodeVaultHeader`, `DeriveVaultKey`, `EncodeEntriesPayload`, `DecodeEntriesPayload`, `SealVaultEnvelope`, `MaxVaultFileBytes`.
 
@@ -102,14 +102,14 @@ Key protections:
 
 ## Performance Baselines
 
-Measured on **Lin 0.22.0-rc.1** (`aarch64-macos`, `lin bench --opt speed --samples 5 --time 200ms .`):
+Measured on **Lin 0.22.0** (`aarch64-macos`, `lin bench --opt speed --time 100ms --samples 3 .`):
 
-| Benchmark | Before (`0.1.4`) | After (`0.1.5`, `0 unsafe`) | Speedup | Throughput | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchMemoryKeyringGetSet` | `1.1 us (11a)` | `1.2 us (9a)` | `-2 allocs` | `-` | `178 B` | `9` |
-| `BenchVaultSeal100Entries` | `85.6 us (11a)` | `74.2 us (11a)` | `1.15x` | `-` | `16.8 KB` | `11` |
-| `BenchVaultOpen100Entries` | `774.3 us (721a)` | `122.3 us (227a)` | `6.33x` | `51.4 MB/s` | `84.9 KB` | `227` |
-| `BenchDeriveVaultKeyFast` | `635.2 us (502a)` | `47.9 us (8a)` | `13.26x` | `-` | `64.2 KB` | `8` |
+| Benchmark | `0.1.7` Median (`0 unsafe`) | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchMemoryKeyringGetSet` | `1.2 us` | `-` | `177 B` | `9` |
+| `BenchVaultSeal100Entries` | `71.6 us` | `-` | `16.9 KB` | `11` |
+| `BenchVaultOpen100Entries` | `111.2 us` | `56.5 MB/s` | `84.9 KB` | `227` |
+| `BenchDeriveVaultKeyFast` | `46.1 us` | `-` | `64.2 KB` | `8` |
 
 ## Development
 

@@ -1,7 +1,7 @@
 //! Thread-safe in-memory keyring backend.
 //!
 //! Stores secret bytes inside a heap-boxed `MemKeyringState` protected by a
-//! `KeyringLock` (`Channel[Bool](1)` when `BuildTarget.HAS_THREADS`, single-thread
+//! `Mutex[Unit]`-backed `KeyringLock` when `BuildTarget.HAS_THREADS` (single-thread
 //! no-op fallback on `wasm32-wasi` and other single-threaded targets).
 //! Overwritten or deleted secret byte buffers are zeroized in-place via
 //! `grove.crypto.ZeroizeBytes`.
@@ -10,7 +10,7 @@ import grove.crypto as gcrypto
 
 @When(BuildTarget.HAS_THREADS)
 struct KeyringLock {
-	ch: Channel[Bool]
+	mu: Mutex[Unit]
 }
 
 @When(!BuildTarget.HAS_THREADS)
@@ -18,34 +18,13 @@ struct KeyringLock {}
 
 @When(BuildTarget.HAS_THREADS)
 fun NewKeyringLock() -> KeyringLock {
-	let ch: Channel[Bool] = Channel[Bool].New(1)
-	_ = ch.TrySend(true)
-	KeyringLock{ ch: ch }
+	KeyringLock{ mu: Mutex[Unit].New(.()) }
 }
 
 @When(!BuildTarget.HAS_THREADS)
 fun NewKeyringLock() -> KeyringLock {
 	KeyringLock{}
 }
-
-@When(BuildTarget.HAS_THREADS)
-fun AcquireLock(lk: KeyringLock) {
-	_ = <-lk.ch
-}
-
-@When(!BuildTarget.HAS_THREADS)
-fun AcquireLock(_lk: KeyringLock) {}
-
-@When(BuildTarget.HAS_THREADS)
-fun ReleaseLock(lk: KeyringLock) {
-	match lk.ch <- true {
-		.Ok(_) => {}
-		.Err(_) => {}
-	}
-}
-
-@When(!BuildTarget.HAS_THREADS)
-fun ReleaseLock(_lk: KeyringLock) {}
 
 /// Zeroizes every secret byte buffer in `entries` and clears the map.
 fun ZeroizeSecretEntriesMap(entries: Map[String, List[U8]]) {
@@ -91,59 +70,23 @@ def MemoryKeyring {
 		let st = box MemKeyringState{ entries: entries; limits: limits }
 		.Ok(MemoryKeyring{ state: st; lock: NewKeyringLock() })
 	}
-}
 
-def MemoryKeyring: KeyringBackend {
-	pub fun Get(self, service: String, account: String) -> String ! KeyringError {
-		AcquireLock(self.lock)
+	fun GetUnlocked(self, service: String, account: String) -> String ! KeyringError {
 		let limits = (*self.state).limits
-		match ValidateName(service, "service", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		match ValidateName(account, "account", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
+		try ValidateName(service, "service", limits.maxNameBytes)
+		try ValidateName(account, "account", limits.maxNameBytes)
 		let key = ComposeEntryKey(service, account)
-		let res: String ! KeyringError = match (*self.state).entries.Get(key) {
+		match (*self.state).entries.Get(key) {
 			.Some(buf) => .Ok(String.FromBytes(buf.AsSlice()))
 			.None => .Err(KeyringError.New(.NotFound, "entry not found"))
 		}
-		ReleaseLock(self.lock)
-		res
 	}
 
-	pub fun Set(self, service: String, account: String, secret: String) -> Unit ! KeyringError {
-		AcquireLock(self.lock)
+	fun SetUnlocked(self, service: String, account: String, secret: String) -> Unit ! KeyringError {
 		let limits = (*self.state).limits
-		match ValidateName(service, "service", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		match ValidateName(account, "account", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		match ValidateSecret(secret, limits.maxSecretBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
+		try ValidateName(service, "service", limits.maxNameBytes)
+		try ValidateName(account, "account", limits.maxNameBytes)
+		try ValidateSecret(secret, limits.maxSecretBytes)
 		let key = ComposeEntryKey(service, account)
 		match (*self.state).entries.Get(key) {
 			.Some(oldBuf) => {
@@ -152,36 +95,20 @@ def MemoryKeyring: KeyringBackend {
 			}
 			.None => {
 				if (*self.state).entries.Len() >= limits.maxEntries {
-					ReleaseLock(self.lock)
 					return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
 				}
 			}
 		}
 		(*self.state).entries.Set(key, StrToByteList(secret))
-		ReleaseLock(self.lock)
 		.Ok(.())
 	}
 
-	pub fun Delete(self, service: String, account: String) -> Bool ! KeyringError {
-		AcquireLock(self.lock)
+	fun DeleteUnlocked(self, service: String, account: String) -> Bool ! KeyringError {
 		let limits = (*self.state).limits
-		match ValidateName(service, "service", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		match ValidateName(account, "account", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
+		try ValidateName(service, "service", limits.maxNameBytes)
+		try ValidateName(account, "account", limits.maxNameBytes)
 		let key = ComposeEntryKey(service, account)
-		let prevOpt = (*self.state).entries.Get(key)
-		let existed = match prevOpt {
+		let existed = match (*self.state).entries.Get(key) {
 			.Some(oldBuf) => {
 				var b = oldBuf
 				gcrypto.ZeroizeBytes(var b)
@@ -190,22 +117,50 @@ def MemoryKeyring: KeyringBackend {
 			}
 			.None => false
 		}
-		ReleaseLock(self.lock)
 		.Ok(existed)
 	}
 
-	pub fun ListAccounts(self, service: String) -> List[String] ! KeyringError {
-		AcquireLock(self.lock)
+	fun ListAccountsUnlocked(self, service: String) -> List[String] ! KeyringError {
 		let limits = (*self.state).limits
-		match ValidateName(service, "service", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		let accounts = CollectServiceAccountsBytes((*self.state).entries, service)
-		ReleaseLock(self.lock)
-		.Ok(accounts)
+		try ValidateName(service, "service", limits.maxNameBytes)
+		.Ok(CollectServiceAccountsBytes((*self.state).entries, service))
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+def MemoryKeyring: KeyringBackend {
+	pub fun Get(self, service: String, account: String) -> String ! KeyringError {
+		self.lock.mu.With[String ! KeyringError] { _ => self.GetUnlocked(service, account) }
+	}
+
+	pub fun Set(self, service: String, account: String, secret: String) -> Unit ! KeyringError {
+		self.lock.mu.With[Unit ! KeyringError] { _ => self.SetUnlocked(service, account, secret) }
+	}
+
+	pub fun Delete(self, service: String, account: String) -> Bool ! KeyringError {
+		self.lock.mu.With[Bool ! KeyringError] { _ => self.DeleteUnlocked(service, account) }
+	}
+
+	pub fun ListAccounts(self, service: String) -> List[String] ! KeyringError {
+		self.lock.mu.With[List[String] ! KeyringError] { _ => self.ListAccountsUnlocked(service) }
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+def MemoryKeyring: KeyringBackend {
+	pub fun Get(self, service: String, account: String) -> String ! KeyringError {
+		self.GetUnlocked(service, account)
+	}
+
+	pub fun Set(self, service: String, account: String, secret: String) -> Unit ! KeyringError {
+		self.SetUnlocked(service, account, secret)
+	}
+
+	pub fun Delete(self, service: String, account: String) -> Bool ! KeyringError {
+		self.DeleteUnlocked(service, account)
+	}
+
+	pub fun ListAccounts(self, service: String) -> List[String] ! KeyringError {
+		self.ListAccountsUnlocked(service)
 	}
 }

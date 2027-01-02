@@ -42,6 +42,7 @@ pub struct KeyringError {
 
 def KeyringError {
 	/// Constructs a new `KeyringError`.
+	@Cold
 	pub fun New(kind: KeyringErrorKind, message: String) -> KeyringError {
 		KeyringError{ kind: kind; message: message }
 	}

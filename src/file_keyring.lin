@@ -10,6 +10,7 @@ import grove.crypto as gcrypto
 import grove.fs as gfs
 import std.fs
 import std.rand
+import std.sync
 
 struct EncryptedVaultState {
 	path: String
@@ -28,7 +29,7 @@ struct EncryptedVaultState {
 /// subsequent operations return `KeyringErrorKind.Locked`.
 pub struct EncryptedFileKeyring {
 	state: ^EncryptedVaultState
-	lock: KeyringLock
+	lock: sync.RwLock[Unit]
 }
 
 fun ValidateVaultPath(path: String) -> Unit ! KeyringError {
@@ -202,7 +203,7 @@ def EncryptedFileKeyring {
 					limits: limits
 					locked: false
 				}
-				.Ok(EncryptedFileKeyring{ state: st; lock: NewKeyringLock() })
+				.Ok(EncryptedFileKeyring{ state: st; lock: sync.RwLock[Unit].New(.()) })
 			}
 			.Err(e) => {
 				if e.kind != .NotFound {
@@ -230,7 +231,7 @@ def EncryptedFileKeyring {
 					limits: limits
 					locked: false
 				}
-				.Ok(EncryptedFileKeyring{ state: st; lock: NewKeyringLock() })
+				.Ok(EncryptedFileKeyring{ state: st; lock: sync.RwLock[Unit].New(.()) })
 			}
 		}
 	}
@@ -241,91 +242,57 @@ def EncryptedFileKeyring {
 	/// Calling `Lock()` multiple times is safe and idempotent. Subsequent calls
 	/// to `Get`, `Set`, `Delete`, and `ListAccounts` return `KeyringErrorKind.Locked`.
 	pub fun Lock(self) {
-		AcquireLock(self.lock)
+		var guard = self.lock.Write()
+		defer guard.Unlock()
 		if !(*self.state).locked {
 			gcrypto.ZeroizeBytes(var (*self.state).key)
 			ZeroizeSecretEntriesMap((*self.state).entries)
 			(*self.state).entries = Map[String, List[U8]].New()
 			(*self.state).locked = true
 		}
-		ReleaseLock(self.lock)
 	}
 
 	/// Returns `true` if this vault handle has been locked.
 	pub fun IsLocked(self) -> Bool {
-		AcquireLock(self.lock)
-		let locked = (*self.state).locked
-		ReleaseLock(self.lock)
-		locked
+		var guard = self.lock.Read()
+		defer guard.Unlock()
+		(*self.state).locked
 	}
 }
 
 def EncryptedFileKeyring: KeyringBackend {
 	pub fun Get(self, service: String, account: String) -> String ! KeyringError {
-		AcquireLock(self.lock)
+		var guard = self.lock.Read()
+		defer guard.Unlock()
 		if (*self.state).locked {
-			ReleaseLock(self.lock)
 			return .Err(KeyringError.New(.Locked, "keyring is locked"))
 		}
 		let limits = (*self.state).limits
-		match ValidateName(service, "service", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		match ValidateName(account, "account", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
+		try ValidateName(service, "service", limits.maxNameBytes)
+		try ValidateName(account, "account", limits.maxNameBytes)
 		let key = ComposeEntryKey(service, account)
-		let res: String ! KeyringError = match (*self.state).entries.Get(key) {
+		match (*self.state).entries.Get(key) {
 			.Some(buf) => .Ok(String.FromBytes(buf.AsSlice()))
 			.None => .Err(KeyringError.New(.NotFound, "entry not found"))
 		}
-		ReleaseLock(self.lock)
-		res
 	}
 
 	pub fun Set(self, service: String, account: String, secret: String) -> Unit ! KeyringError {
-		AcquireLock(self.lock)
+		var guard = self.lock.Write()
+		defer guard.Unlock()
 		if (*self.state).locked {
-			ReleaseLock(self.lock)
 			return .Err(KeyringError.New(.Locked, "keyring is locked"))
 		}
 		let limits = (*self.state).limits
-		match ValidateName(service, "service", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		match ValidateName(account, "account", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		match ValidateSecret(secret, limits.maxSecretBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
+		try ValidateName(service, "service", limits.maxNameBytes)
+		try ValidateName(account, "account", limits.maxNameBytes)
+		try ValidateSecret(secret, limits.maxSecretBytes)
 		let entryKey = ComposeEntryKey(service, account)
 		let exists = match (*self.state).entries.Get(entryKey) {
 			.Some(_) => true
 			.None => false
 		}
 		if !exists && (*self.state).entries.Len() >= limits.maxEntries {
-			ReleaseLock(self.lock)
 			return .Err(KeyringError.New(.LimitExceeded, "maxEntries limit exceeded"))
 		}
 		let candidate = CloneEntriesMap((*self.state).entries)
@@ -341,45 +308,30 @@ def EncryptedFileKeyring: KeyringBackend {
 			.Ok(_) => {
 				ZeroizeSecretEntriesMap((*self.state).entries)
 				(*self.state).entries = candidate
-				ReleaseLock(self.lock)
 				.Ok(.())
 			}
 			.Err(e) => {
 				ZeroizeSecretEntriesMap(candidate)
-				ReleaseLock(self.lock)
 				.Err(e)
 			}
 		}
 	}
 
 	pub fun Delete(self, service: String, account: String) -> Bool ! KeyringError {
-		AcquireLock(self.lock)
+		var guard = self.lock.Write()
+		defer guard.Unlock()
 		if (*self.state).locked {
-			ReleaseLock(self.lock)
 			return .Err(KeyringError.New(.Locked, "keyring is locked"))
 		}
 		let limits = (*self.state).limits
-		match ValidateName(service, "service", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		match ValidateName(account, "account", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
+		try ValidateName(service, "service", limits.maxNameBytes)
+		try ValidateName(account, "account", limits.maxNameBytes)
 		let entryKey = ComposeEntryKey(service, account)
 		let exists = match (*self.state).entries.Get(entryKey) {
 			.Some(_) => true
 			.None => false
 		}
 		if !exists {
-			ReleaseLock(self.lock)
 			return .Ok(false)
 		}
 		let candidate = CloneEntriesMap((*self.state).entries)
@@ -395,33 +347,23 @@ def EncryptedFileKeyring: KeyringBackend {
 			.Ok(_) => {
 				ZeroizeSecretEntriesMap((*self.state).entries)
 				(*self.state).entries = candidate
-				ReleaseLock(self.lock)
 				.Ok(true)
 			}
 			.Err(e) => {
 				ZeroizeSecretEntriesMap(candidate)
-				ReleaseLock(self.lock)
 				.Err(e)
 			}
 		}
 	}
 
 	pub fun ListAccounts(self, service: String) -> List[String] ! KeyringError {
-		AcquireLock(self.lock)
+		var guard = self.lock.Read()
+		defer guard.Unlock()
 		if (*self.state).locked {
-			ReleaseLock(self.lock)
 			return .Err(KeyringError.New(.Locked, "keyring is locked"))
 		}
 		let limits = (*self.state).limits
-		match ValidateName(service, "service", limits.maxNameBytes) {
-			.Ok(_) => {}
-			.Err(e) => {
-				ReleaseLock(self.lock)
-				return .Err(e)
-			}
-		}
-		let accounts = CollectServiceAccountsBytes((*self.state).entries, service)
-		ReleaseLock(self.lock)
-		.Ok(accounts)
+		try ValidateName(service, "service", limits.maxNameBytes)
+		.Ok(CollectServiceAccountsBytes((*self.state).entries, service))
 	}
 }

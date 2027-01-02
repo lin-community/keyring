@@ -8,20 +8,20 @@
 - **跨平台一致**：Linux、macOS 与 Windows 行为完全一致；纯 Sans-IO 编解码核与 `MemoryKeyring` 与文件系统 IO 解耦。
 - **动态分发友好**：`KeyringBackend` 全部方法接收者均为 `self`，支持 `dyn KeyringBackend`。
 
-## 近期变更（`0.1.5`）
+## 近期变更（`0.1.7`）
 
-- 全面移除剩余 6 处 `unsafe`（`6 -> 0 unsafe`），以 100% 安全纯 Lin 实现 UTF-8 校验、小端编解码与栈缓冲复合键拼接。
-- 升级 `lin-community/grove >=0.8.3`（`features = ["crypto"]`）并刷新 `lin.lock`（`argon2`、`bytes`）。
-- 补齐 Windows CI `core.autocrlf false` 防护并合并单遍 `IsValidUtf8NoControl` 校验。
+- 将 `Channel[Bool](1)` 信号量锁替换为标准互斥锁（`MemoryKeyring` 使用 `Mutex[Unit]`，`EncryptedFileKeyring` 使用 `std.sync.RwLock[Unit]`）。
+- 同步吸收 `grove@0.9.0`（更新 `lin.lock`），并补齐 `Lin 0.22.0` CI 的 `--include-tests` 与 `--opt speed` 门禁。
+- 保持 100% 安全纯 Lin（`0 unsafe`、`0 FFI`）UTF-8 校验、小端编解码与栈缓冲复合键拼接。
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/keyring" = "^0.1.5"
+"lin-community/keyring" = "^0.1.7"
 ```
 
-要求 Lin `>=0.22.0-rc.1`。依赖：`lin-community/argon2 >=0.1.1`、`lin-community/grove >=0.8.3`（`features = ["crypto"]`）。
+要求 Lin `>=0.22.0`。依赖：`lin-community/argon2 >=0.1.1`、`lin-community/grove >=0.8.3`（`features = ["crypto"]`）。
 
 ## 快速上手
 
@@ -60,7 +60,7 @@ pub fun DemoMemory() -> List[String] ! keyring.KeyringError {
   - `VaultKdfParams { memoryKiB: U32 = 19456; iterations: U32 = 2; parallelism: U32 = 1 }`
 - **统一接口**：`KeyringBackend`（`Get`、`Set`、`Delete`、`ListAccounts`，全部使用 `self` 接收者）。
 - **内置实现**：
-  - `MemoryKeyring.New()` / `MemoryKeyring.NewWithLimits(limits)`（堆箱状态 + 同级 `Channel[Bool](1)` 互斥锁）。
+  - `MemoryKeyring.New()` / `MemoryKeyring.NewWithLimits(limits)`（堆箱状态 + `Mutex` 互斥锁）。
   - `EncryptedFileKeyring.Open(path, masterPassword, limits)` / `OpenWithParams(path, masterPassword, limits, kdfParams)` / `Lock(self)` / `IsLocked(self)`.
 - **纯 Sans-IO 编解码辅助函数**：`EncodeVaultHeader`、`DeriveVaultKey`、`EncodeEntriesPayload`、`DecodeEntriesPayload`、`SealVaultEnvelope`、`MaxVaultFileBytes`。
 
@@ -102,14 +102,14 @@ pub fun DemoMemory() -> List[String] ! keyring.KeyringError {
 
 ## 性能基准
 
-在 **Lin 0.22.0-rc.1**（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms .`）下实测：
+在 **Lin 0.22.0**（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 .`）下实测：
 
-| 基准用例 | 优化前（`0.1.4`） | 优化后（`0.1.5`，`0 unsafe`） | 加速比 | 吞吐 | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchMemoryKeyringGetSet` | `1.1 us (11a)` | `1.2 us (9a)` | `-2 allocs` | `-` | `178 B` | `9` |
-| `BenchVaultSeal100Entries` | `85.6 us (11a)` | `74.2 us (11a)` | `1.15x` | `-` | `16.8 KB` | `11` |
-| `BenchVaultOpen100Entries` | `774.3 us (721a)` | `122.3 us (227a)` | `6.33x` | `51.4 MB/s` | `84.9 KB` | `227` |
-| `BenchDeriveVaultKeyFast` | `635.2 us (502a)` | `47.9 us (8a)` | `13.26x` | `-` | `64.2 KB` | `8` |
+| 基准用例 | `0.1.7` 中位数（`0 unsafe`） | 吞吐 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchMemoryKeyringGetSet` | `1.2 us` | `-` | `177 B` | `9` |
+| `BenchVaultSeal100Entries` | `71.6 us` | `-` | `16.9 KB` | `11` |
+| `BenchVaultOpen100Entries` | `111.2 us` | `56.5 MB/s` | `84.9 KB` | `227` |
+| `BenchDeriveVaultKeyFast` | `46.1 us` | `-` | `64.2 KB` | `8` |
 
 ## 开发与校验
 

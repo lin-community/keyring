@@ -54,7 +54,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests (verbose)
         shell: bash
@@ -78,6 +78,9 @@ jobs:
             echo "::error::keyring ran no tests"
             exit 1
           fi
+
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed -v .
 
       - name: Race tests (Linux)
         if: runner.os == 'Linux'
